@@ -12,12 +12,14 @@ const tlsPort = Number(config.DEPLOY_TLS_PORT ?? 8097);
 for (const value of [port, tlsPort]) if (!Number.isInteger(value) || value < 1024 || value > 65535) throw new Error('Invalid deployment port');
 const dns = config.DEPLOY_DNS;
 if (dns && !isIP(dns)) throw new Error('DEPLOY_DNS must be an IP address');
+const sourceRepository = 'https://github.com/HiveMagnus/Emberfold';
+const acceptedSources = [sourceRepository, 'https://github.com/ChefTaco/emberfold'];
 const publishedImage = config.DEPLOY_IMAGE;
 if (publishedImage && !/^ghcr\.io\/cheftaco\/emberfold@sha256:[a-f0-9]{64}$/.test(publishedImage)) throw new Error('DEPLOY_IMAGE must pin the published service image by digest');
 const remoteRoot = '"$HOME/.local/share/emberfold"';
 await mkdir('output/deploy', { recursive: true });
 const probe = `node -e ${quote(String.raw`const fs=require('fs');const root=process.env.HOME+'/.local/share/emberfold';const text=fs.readFileSync(root+'/service.env','utf8');const line=text.split('\n').find(line=>line.startsWith('EMBERFOLD_API_TOKEN='));if(!line)throw Error('Token unavailable');const token=line.slice(line.indexOf('=')+1);(async()=>{const base='http://127.0.0.1:${port}';const health=await fetch(base+'/healthz');const anonymous=await fetch(base+'/v1/prepare',{method:'POST'});const prepared=await fetch(base+'/v1/prepare',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({schema_version:1,namespace:'synthetic:deployment',instructions:'Current application policy',history:[],exchanges:[],current:[{id:'current',role:'user',content:'Synthetic deployment check'}],budget:{context_tokens:8192,output_reserve_tokens:1024}})});const body=await prepared.json();if(!health.ok||anonymous.status!==401||!prepared.ok||!body.fits)throw Error('Service verification failed');console.log(JSON.stringify({health:health.status,anonymous:anonymous.status,authenticated:prepared.status,fits:body.fits}))})().catch(()=>process.exit(1));`)}`;
-const start = image => `docker run -d --name emberfold --restart unless-stopped --label org.opencontainers.image.source=https://github.com/ChefTaco/emberfold --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 512m --tmpfs /tmp:rw,noexec,nosuid,size=32m ${dns ? '--dns ' + quote(dns) : ''} -p 127.0.0.1:${port}:8096 --env-file ${remoteRoot}/service.env -v ${remoteRoot}/service.json:/config/service.json:ro ${quote(image)}`;
+const start = image => `docker run -d --name emberfold --restart unless-stopped --label org.opencontainers.image.source=${sourceRepository} --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 512m --tmpfs /tmp:rw,noexec,nosuid,size=32m ${dns ? '--dns ' + quote(dns) : ''} -p 127.0.0.1:${port}:8096 --env-file ${remoteRoot}/service.env -v ${remoteRoot}/service.json:/config/service.json:ro ${quote(image)}`;
 const restoreConfig = directory => {
   if (!/^releases\/[a-f0-9]{40}-\d+\/previous$/.test(directory)) throw new Error('Invalid rollback configuration path');
   return `cp ${remoteRoot}/${quote(directory)}/service.env ${remoteRoot}/service.env && cp ${remoteRoot}/${quote(directory)}/service.json ${remoteRoot}/service.json`;
@@ -60,7 +62,7 @@ if (action === 'preflight') {
   const previous = await remote('docker inspect --format "{{.Image}}" emberfold 2>/dev/null || true');
   if (previous.trim()) {
     const source = await remote('docker inspect --format \'{{index .Config.Labels "org.opencontainers.image.source"}}\' emberfold');
-    if (source.trim() !== 'https://github.com/ChefTaco/emberfold') throw new Error('Existing container is not managed by Emberfold');
+    if (!acceptedSources.includes(source.trim())) throw new Error('Existing container is not managed by Emberfold');
     await remote(`umask 077; mkdir -p ${root}/previous && cp ${remoteRoot}/service.env ${root}/previous/service.env && cp ${remoteRoot}/service.json ${root}/previous/service.json`);
   }
   await remote('cd ' + root + ' && printf "%s  source.tar\\n" ' + quote(archiveSha) + ' | sha256sum -c - && tar -xf source.tar', undefined, { diagnostic: true });

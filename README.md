@@ -18,7 +18,7 @@ Ardent imports the library directly. The service is optional and holds no
 authoritative transcript or checkpoint head. Hosts publish candidates with
 transactional source, policy, and head checks.
 
-Emberfold is one product in the [Hive:Magnus](https://github.com/ChefTaco/hive) suite. The
+Emberfold is one product in the [Hive:Magnus](https://github.com/HiveMagnus/Hive) suite. The
 suite's `full` profile runs the service image; the library and CLI work on their own.
 
 ## Install
@@ -58,10 +58,10 @@ The service and CLI accept `http`, opt-in `emberpath` (an Emberpath gateway; see
 
 The [standard Hermes plugin](integrations/emberfold-hermes/README.md) runs
 Emberfold locally and reuses Hermes's compression model and credentials. Install
-[Hermes Plugin 0.2.0](https://github.com/ChefTaco/emberfold/releases/tag/hermes-v0.2.0):
+[Hermes Plugin 0.2.0](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.0):
 
 ```bash
-hermes plugins install ChefTaco/emberfold/integrations/emberfold-hermes --ref f77445764f57482bc5a7f14bbd5e1d5aa4c95401 --enable
+hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref f77445764f57482bc5a7f14bbd5e1d5aa4c95401 --enable
 hermes emberfold setup
 hermes emberfold status --json
 ```
@@ -143,7 +143,7 @@ tests, contracts, privacy, packaged installs and the synthetic evaluation. See
 Contract generation is `npm run contracts:write`.
 All checked-in examples and test data are synthetic.
 
-To verify a trusted [Ardent](https://github.com/ChefTaco/Ardent) revision against
+To verify a trusted [Ardent](https://github.com/HiveMagnus/Ardent) revision against
 the candidate Emberfold package, run
 `npm run compat:ardent -- --source ../Ardent --revision origin/main`. This uses
 tracked source from that exact commit, not working-tree edits. It installs a
@@ -153,5 +153,5 @@ and transactional publication fences. Neither checkout's tracked source nor
 production data is modified. CI pins the reviewed Ardent revision; see
 [compatibility](docs/MAGNUS.md).
 
-Extracted from [Magnus / Ardent](https://github.com/ChefTaco/magnus).
+Extracted from [Magnus / Ardent](https://github.com/HiveMagnus/Magnus).
 See [NOTICE](NOTICE) and [Apache-2.0 license](LICENSE).

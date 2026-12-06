@@ -2,7 +2,7 @@
   "name": "@hivemagnus/emberfold-server", "version": "0.8.1", "type": "module",
   "description": "Stateless authenticated HTTP service for Emberfold",
   "license": "Apache-2.0", "author": "ChefTaco",
-  "repository": { "type": "git", "url": "git+https://github.com/ChefTaco/emberfold.git", "directory": "packages/server" },
+  "repository": { "type": "git", "url": "git+https://github.com/HiveMagnus/Emberfold.git", "directory": "packages/server" },
   "engines": { "node": "^24.22.3 || ^26.13.1" },
   "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
   "files": ["dist", "LICENSE", "NOTICE", "README.md"], "publishConfig": { "access": "public" },

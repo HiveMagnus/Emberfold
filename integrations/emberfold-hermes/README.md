@@ -12,12 +12,12 @@ interfaces. The first verified runtime is Hermes `cabaf053b5b42885a9b11827925473
 Install Node `^24.22.3` or `^26.13.1`. No root privileges or Docker are required.
 
 ```bash
-hermes plugins install ChefTaco/emberfold/integrations/emberfold-hermes --ref f77445764f57482bc5a7f14bbd5e1d5aa4c95401 --enable
+hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref f77445764f57482bc5a7f14bbd5e1d5aa4c95401 --enable
 hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This pins [plugin 0.2.0](https://github.com/ChefTaco/emberfold/releases/tag/hermes-v0.2.0),
+This pins [plugin 0.2.0](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.0),
 which uses Emberfold core 0.4.0: later tool results are no
 longer over-truncated and provider failures carry stable codes. Plugin and core
 versions are independent; use 0.2.0 rather than the superseded plugins 0.1.1 and

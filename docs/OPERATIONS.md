@@ -168,7 +168,7 @@ The library, JSON CLI, and service are at `0.8.1`; the service image is a
 linux/amd64 and linux/arm64 index with a build provenance attestation. Its
 runtime stage ships only Node: npm, npx, Corepack, Yarn, and apt are removed,
 so install nothing inside a running container. Hermes plugin `0.2.0` is published independently as
-[`hermes-v0.2.0`](https://github.com/ChefTaco/emberfold/releases/tag/hermes-v0.2.0)
+[`hermes-v0.2.0`](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.0)
 at `f77445764f57482bc5a7f14bbd5e1d5aa4c95401`, with an exact core `0.4.0`
 dependency. Use that release's copy-ready full-commit installation instructions,
 metadata, archive, and SHA-256 checksums, then reinstall the pinned lockfile

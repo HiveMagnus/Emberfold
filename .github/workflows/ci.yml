@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: ChefTaco/Ardent
+          repository: HiveMagnus/Ardent
           ref: 5ff1b5393b4b4dcf512b29c754d6ecc3c152d4d2 # v3.6.0
           path: output/compatibility/ardent
           persist-credentials: false

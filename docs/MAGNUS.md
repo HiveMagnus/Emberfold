@@ -3,7 +3,7 @@
 ## Reviewed consumer
 
 Ardent, the engine's consumer, now lives in its own repository,
-[ChefTaco/Ardent](https://github.com/ChefTaco/Ardent); it was previously
+[HiveMagnus/Ardent](https://github.com/HiveMagnus/Ardent); it was previously
 `packages/ardent` in the Magnus monorepo. The reviewed consumer is Ardent 3.6.0
 (tag `v3.6.0`, commit `5ff1b5393b4b4dcf512b29c754d6ecc3c152d4d2`), which declares
 `@hivemagnus/emberfold` exactly `0.4.0`. Ardent imports only the checkpoint schema,
@@ -74,7 +74,7 @@ while using the native Ardent coordination fence; an Ardent-only scope is not
 implicitly granted. Legacy SQLite read permissions are accepted only inside an
 owner-private state directory, without changing existing permissions.
 
-Follow [Magnus's context-only adoption protocol](https://github.com/ChefTaco/magnus/blob/HEAD/docs/ARDENT_CONTEXT_ADOPTION.md).
+Follow [Magnus's context-only adoption protocol](https://github.com/HiveMagnus/Magnus/blob/HEAD/docs/ARDENT_CONTEXT_ADOPTION.md).
 Staging uses an isolated synthetic database with the profile's configured model
 provider, tools disabled, and exact release, base-runtime, policy, and config pins.
 Adoption preserves originals and unknown effects, restarts the real gateway,
