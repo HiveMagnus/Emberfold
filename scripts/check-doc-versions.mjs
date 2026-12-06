@@ -67,7 +67,7 @@ export function rulesFor(config) {
     { name: 'pin claim', pattern: new RegExp(String.raw`\b(?:pins|pinned|pinning|stages|bundles)(?: exactly)? \`?${product}[ @]${VERSION}`, 'gi'), allowed: (m) => current(m[1]) },
     ...config.extra,
   ];
-  if (config.images.length) rules.push({ name: 'image', pattern: new RegExp(String.raw`ghcr\.io\/cheftaco\/(?:${any(config.images)}):${VERSION}\b`, 'g'), allowed: () => current(self) });
+  if (config.images.length) rules.push({ name: 'image', pattern: new RegExp(String.raw`ghcr\.io\/(?:cheftaco|hivemagnus)\/(?:${any(config.images)}):${VERSION}\b`, 'g'), allowed: () => current(self) });
   if (config.packages.length) rules.push({ name: 'package', pattern: new RegExp(String.raw`(?<![\w/-])(?:${any(config.packages)})@(\d+\.\d+\.\d+)\b`, 'g'), allowed: () => current(self) });
   return rules;
 }

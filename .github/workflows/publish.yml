@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 env:
-  IMAGE: ghcr.io/cheftaco/emberfold
+  IMAGE: ghcr.io/hivemagnus/emberfold
 jobs:
   publish:
     runs-on: ubuntu-24.04
