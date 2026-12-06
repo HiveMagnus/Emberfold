@@ -17,7 +17,7 @@ const read = (path) => readFileSync(new URL(path, root), 'utf8');
 const json = (path) => JSON.parse(read(path));
 
 /** The Ardent release whose commit CI's compatibility gate checks out (`ref: <sha> # vX.Y.Z`). */
-const reviewedArdent = () => /repository: ChefTaco\/Ardent\s+ref: [0-9a-f]{40} # v(\d+\.\d+\.\d+)/.exec(read('.github/workflows/ci.yml'))?.[1];
+const reviewedArdent = () => /repository: HiveMagnus\/Ardent\s+ref: [0-9a-f]{40} # v(\d+\.\d+\.\d+)/.exec(read('.github/workflows/ci.yml'))?.[1];
 
 /**
  * This repository's facts: its product name and version, the image and npm names it publishes,
@@ -61,8 +61,8 @@ export function rulesFor(config) {
   const product = String.raw`(?:@hivemagnus\/)?(${any(names)})`;
   const rules = [
     // The retired npm launcher's documents exist only in the Hive 1.x line, last released as 1.2.2.
-    { name: 'Hive suite release link', pattern: new RegExp(String.raw`ChefTaco\/hive\/(?:blob|tree)\/${VERSION}\/`, 'gi'), allowed: () => ['1.2.2'] },
-    { name: 'Hive suite release link', pattern: new RegExp(String.raw`ChefTaco\/hive\/releases\/tag\/${VERSION}\b`, 'gi'), allowed: () => [] },
+    { name: 'Hive suite release link', pattern: new RegExp(String.raw`HiveMagnus\/Hive\/(?:blob|tree)\/${VERSION}\/`, 'gi'), allowed: () => ['1.2.2'] },
+    { name: 'Hive suite release link', pattern: new RegExp(String.raw`HiveMagnus\/Hive\/releases\/tag\/${VERSION}\b`, 'gi'), allowed: () => [] },
     { name: 'release claim', pattern: new RegExp(String.raw`\b${product}(?: suite)? ${VERSION},? (?:pins|ships|installs|bundles|stages|keeps|includes)\b`, 'gi'), allowed: (m) => current(m[1]) },
     { name: 'pin claim', pattern: new RegExp(String.raw`\b(?:pins|pinned|pinning|stages|bundles)(?: exactly)? \`?${product}[ @]${VERSION}`, 'gi'), allowed: (m) => current(m[1]) },
     ...config.extra,

@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import { z } from 'zod';
 
 const { values } = parseArgs({ options: { source: { type: 'string' }, revision: { type: 'string', default: 'HEAD' } } });
-if (!values.source) throw new Error('Use --source PATH and optionally --revision COMMIT to select a trusted Ardent checkout (github.com/ChefTaco/Ardent)');
+if (!values.source) throw new Error('Use --source PATH and optionally --revision COMMIT to select a trusted Ardent checkout (github.com/HiveMagnus/Ardent)');
 const root = resolve(import.meta.dirname, '..');
 const source = resolve(values.source);
 const revision = execFileSync('git', ['-C', source, 'rev-parse', '--verify', '--end-of-options', `${values.revision}^{commit}`], { encoding: 'utf8' }).trim();
@@ -21,7 +21,7 @@ try {
   await mkdir(env.HOME);
   const run = (command, args, cwd, timeout = 180000) => execFileSync(command, args,
     { cwd, env, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-  // Ardent's tracked source at the selected commit: the repository root of a ChefTaco/Ardent checkout.
+  // Ardent's tracked source at the selected commit: the repository root of a HiveMagnus/Ardent checkout.
   const archive = join(temporary, 'ardent.tar');
   execFileSync('git', ['-C', source, 'archive', '--output', archive, revision]);
   const consumer = join(temporary, 'ardent');
