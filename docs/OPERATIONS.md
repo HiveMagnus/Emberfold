@@ -117,7 +117,7 @@ dedicated file descriptors/stdin, never as process arguments or diagnostic outpu
 Set optional `DEPLOY_DNS` to a trusted resolver IP when container networking needs
 private DNS. Releases snapshot the previous provider configuration and environment
 privately and restore both together with the previous image during rollback.
-Set `DEPLOY_IMAGE=ghcr.io/cheftaco/emberfold@sha256:VERIFIED_DIGEST` to deploy the
+Set `DEPLOY_IMAGE=ghcr.io/hivemagnus/emberfold@sha256:VERIFIED_DIGEST` to deploy the
 published artifact instead of building from the clean checkout. Mutable image
 tags are rejected. Receipts record both the deployment-source revision and the
 actual image ID and registry reference.
@@ -167,12 +167,12 @@ unchanged. Configuration and plugin-version rollback never discard newer message
 The library, JSON CLI, and service are at `0.8.1`; the service image is a
 linux/amd64 and linux/arm64 index with a build provenance attestation. Its
 runtime stage ships only Node: npm, npx, Corepack, Yarn, and apt are removed,
-so install nothing inside a running container. Hermes plugin `0.2.0` is published independently as
-[`hermes-v0.2.0`](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.0)
-at `f77445764f57482bc5a7f14bbd5e1d5aa4c95401`, with an exact core `0.4.0`
+so install nothing inside a running container. Hermes plugin `0.2.1` is published independently as
+[`hermes-v0.2.1`](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.1)
+at `57c5f534d42259dc60b3c0eb9f7aee739cd91754`, with an exact core `0.8.1`
 dependency. Use that release's copy-ready full-commit installation instructions,
 metadata, archive, and SHA-256 checksums, then reinstall the pinned lockfile
-(`hermes emberfold setup --install-deps`). Hermes plugins `0.1.1` and `0.1.0` are
+(`hermes emberfold setup --install-deps`). Hermes plugins `0.2.0`, `0.1.1`, and `0.1.0` are
 superseded; their immutable tags and artifacts remain available.
 
 For another plugin release, verify both supported Node lines, Plugin Doctor,
