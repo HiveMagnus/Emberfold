@@ -39,7 +39,7 @@ against a packed candidate; CI pins the reviewed Ardent commit.
 ## Release path
 
 A `v*` tag runs `.github/workflows/publish.yml`: `npm run verify`, npm trusted publishing of
-the three packages, then the `ghcr.io/cheftaco/emberfold` service image. Hermes plugin
+the three packages, then the `ghcr.io/hivemagnus/emberfold` service image. Hermes plugin
 releases use `hermes-v*` tags and never republish the core packages. Hive's signed suite
 manifest pins the image digest, and Ardent pins the core version exactly; see
 `docs/MAGNUS.md` before changing either.

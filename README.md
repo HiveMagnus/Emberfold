@@ -73,7 +73,7 @@ verifying a real session. Installation alone is not activation.
 
 No Emberfold account, remote service, or Hermes fork is required. Existing memory
 providers remain independent. The plugin is versioned separately from the core:
-plugin `0.2.1` pins `@hivemagnus/emberfold@0.5.1` (the published plugin 0.2.0
+plugin `0.2.1` pins `@hivemagnus/emberfold@0.8.1` (the published plugin 0.2.0
 uses core 0.4.0). Follow the plugin's
 [onboarding and rollback guide](integrations/emberfold-hermes/README.md) and
 [scoped adoption checklist](integrations/emberfold-hermes/DEPLOYMENT.md).
