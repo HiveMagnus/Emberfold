@@ -12,19 +12,15 @@ interfaces. The first verified runtime is Hermes `cabaf053b5b42885a9b11827925473
 Install Node `^24.22.3` or `^26.13.1`. No root privileges or Docker are required.
 
 ```bash
-hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref f77445764f57482bc5a7f14bbd5e1d5aa4c95401 --enable
+hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref 57c5f534d42259dc60b3c0eb9f7aee739cd91754 --enable
 hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This pins [plugin 0.2.0](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.0),
-which uses Emberfold core 0.4.0: later tool results are no
-longer over-truncated and provider failures carry stable codes. Plugin and core
-versions are independent; use 0.2.0 rather than the superseded plugins 0.1.1 and
-0.1.0. The next plugin release, 0.2.1, pins `@hivemagnus/emberfold@0.8.1`, whose
-summarizer sees each excerpt's role and tool calls; until it is published,
-install 0.2.0 as above. Future pins must be
-reviewed **40-character commits**, not tags or branches. Accept Hermes's separate
+This pins [plugin 0.2.1](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.1),
+which uses Emberfold core 0.8.1. Its summarizer sees each excerpt's role and tool
+calls. The plugin also supports Hermes versions that require explicit
+compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
 Node dependency question during installation. If dependencies were skipped, run
 `hermes emberfold setup --install-deps` to explicitly install the pinned lockfile.
 This executes `npm ci --ignore-scripts` inside this plugin only.

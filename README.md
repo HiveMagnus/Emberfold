@@ -30,7 +30,7 @@ npm install @hivemagnus/emberfold            # library
 npm install -g @hivemagnus/emberfold-cli     # the emberfold command
 ```
 
-The service image is `ghcr.io/cheftaco/emberfold` (linux/amd64 and linux/arm64, exact
+The service image is `ghcr.io/hivemagnus/emberfold` (linux/amd64 and linux/arm64, exact
 version tags). It listens on port 8096, reads `/config/service.json` and answers `/healthz`.
 With the suite, `hive.sh` installs and configures it; on its own, see
 [operations](docs/OPERATIONS.md#optional-http-service) for the configuration file.
@@ -58,10 +58,10 @@ The service and CLI accept `http`, opt-in `emberpath` (an Emberpath gateway; see
 
 The [standard Hermes plugin](integrations/emberfold-hermes/README.md) runs
 Emberfold locally and reuses Hermes's compression model and credentials. Install
-[Hermes Plugin 0.2.0](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.0):
+[Hermes Plugin 0.2.1](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.1):
 
 ```bash
-hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref f77445764f57482bc5a7f14bbd5e1d5aa4c95401 --enable
+hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref 57c5f534d42259dc60b3c0eb9f7aee739cd91754 --enable
 hermes emberfold setup
 hermes emberfold status --json
 ```
@@ -73,8 +73,7 @@ verifying a real session. Installation alone is not activation.
 
 No Emberfold account, remote service, or Hermes fork is required. Existing memory
 providers remain independent. The plugin is versioned separately from the core:
-plugin `0.2.1` pins `@hivemagnus/emberfold@0.8.1` (the published plugin 0.2.0
-uses core 0.4.0). Follow the plugin's
+plugin `0.2.1` pins `@hivemagnus/emberfold@0.8.1`. Follow the plugin's
 [onboarding and rollback guide](integrations/emberfold-hermes/README.md) and
 [scoped adoption checklist](integrations/emberfold-hermes/DEPLOYMENT.md).
 
