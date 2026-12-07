@@ -21,7 +21,7 @@ This pins [plugin 0.2.0](https://github.com/HiveMagnus/Emberfold/releases/tag/he
 which uses Emberfold core 0.4.0: later tool results are no
 longer over-truncated and provider failures carry stable codes. Plugin and core
 versions are independent; use 0.2.0 rather than the superseded plugins 0.1.1 and
-0.1.0. The next plugin release, 0.2.1, pins `@hivemagnus/emberfold@0.5.1`, whose
+0.1.0. The next plugin release, 0.2.1, pins `@hivemagnus/emberfold@0.8.1`, whose
 summarizer sees each excerpt's role and tool calls; until it is published,
 install 0.2.0 as above. Future pins must be
 reviewed **40-character commits**, not tags or branches. Accept Hermes's separate
