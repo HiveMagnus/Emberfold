@@ -518,6 +518,18 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(calls[0][2]["inherit_from"], "compression")
         self.assertEqual(calls[1][1][0].name, "emberfold")
 
+    def test_legacy_task_registration_uses_the_configured_route_without_fallbacks(self):
+        calls = []
+        def register_task(key, *, display_name, description, defaults):
+            calls.append((key, defaults))
+        ctx = types.SimpleNamespace(llm=Summarizer(), register_auxiliary_task=register_task)
+        for name in ("register_context_engine", "register_hook", "register_cli_command", "register_middleware"):
+            setattr(ctx, name, lambda *args, **kwargs: None)
+        config = {"auxiliary": {"compression": {"provider": "custom", "model": "synthetic", "fallback_chain": [{"provider": "other"}]}}}
+        with patch.object(plugin, "read_config", return_value=config), patch.object(engine_module, "read_config", return_value=config), patch.object(engine_module, "home_path", return_value=Path(tempfile.gettempdir())):
+            plugin.register(ctx)
+        self.assertEqual(calls, [("emberfold_compression", {"provider": "custom", "model": "synthetic", "fallback_chain": []})])
+
     def test_skipped_dependencies_have_actionable_error(self):
         with patch.object(protocol, "ROOT", Path("/nonexistent-synthetic-plugin")):
             with self.assertRaisesRegex(protocol.EmberfoldError, "DEPENDENCIES_MISSING"):
