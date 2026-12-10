@@ -148,6 +148,17 @@ describe('audit trail', () => {
     expect(trail.page({ after: { id: 'cccccccccccc.6' }, limit: 200 })).toEqual({ kind: 'invalid' });
   });
 
+  it('resumes at the first retained record when retention has advanced since a restart', () => {
+    const trail = new AuditTrail({ retained: 1, boot: 'cccccccccccc' });
+    trail.record('config.load', 'success', { type: 'service', id: 'static-bearer' }, {});
+    trail.record('context.recall', 'success', { type: 'service', id: 'static-bearer' }, {});
+    const expired = trail.page({ after: { id: 'aaaaaaaaaaaa.7' }, limit: 200 });
+    if (expired.kind !== 'expired') throw new Error(`expected expiration, got ${expired.kind}`);
+    expect(expired.reason).toBe('restarted');
+    const after = decodeAuditCursor(expired.earliestCursor)!;
+    expect(data(trail.page({ after, limit: 200 })).map(record => record.id)).toEqual(['emberfold:audit:cccccccccccc.2']);
+  });
+
   it('records at most a minute\'s share of refusals and counts the rest on the next one', () => {
     let now = 1_000_000;
     const trail = new AuditTrail({ now: () => now });

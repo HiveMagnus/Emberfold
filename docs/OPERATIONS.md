@@ -183,8 +183,8 @@ starts again at every start. IDs and cursors carry a per-start boot ID
 that were pushed out, are gone, and the export says so instead of skipping them: a
 cursor from an earlier start, or one older than the records still kept, gets `410` with
 `code: "CURSOR_EXPIRED"`, `reason` (`restarted` or `retention`) and
-`earliest_available_cursor`, the cursor to resume from (after a restart, the new trail's
-`config.load`). The service also logs `audit_export_gap`. A cursor past the newest
+`earliest_available_cursor`, which resumes at the oldest available record in the current
+trail. The service also logs `audit_export_gap`. A cursor past the newest
 record gets `400`.
 
 ## Hermes plugin

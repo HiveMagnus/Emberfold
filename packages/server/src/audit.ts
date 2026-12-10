@@ -33,7 +33,7 @@ export type AuditTrailPage =
  * so the trail starts again at every start, under a new boot ID. Record IDs and cursors carry the
  * boot ID. Records the collector had not read before a restart are gone, as are records past the
  * newest {@link AUDIT_RETAINED_RECORDS}; a cursor that would skip any gets `410` with the cursor to
- * resume from (for a restart, the new trail's beginning, its `config.load` record).
+ * resume from, immediately before the oldest record still retained.
  */
 export class AuditTrail {
   readonly boot: string;
@@ -101,7 +101,7 @@ export class AuditTrail {
     if (query.after) {
       const match = typeof query.after.id === 'string' && query.after.at === undefined ? /^([a-f0-9]{12})\.(\d{1,15})$/.exec(query.after.id) : null;
       if (!match) return { kind: 'invalid' };
-      if (match[1] !== this.boot) return { kind: 'expired', reason: 'restarted', earliestCursor: this.#cursor(0) };
+      if (match[1] !== this.boot) return { kind: 'expired', reason: 'restarted', earliestCursor: this.#cursor(this.#floor) };
       after = Number(match[2]);
       if (after > this.#seq) return { kind: 'invalid' };
       if (after < this.#floor) return { kind: 'expired', reason: 'retention', earliestCursor: this.#cursor(this.#floor) };
