@@ -6,20 +6,27 @@ import { createLogger } from '@hivemagnus/hive-common/log';
 import { handleHealth } from '@hivemagnus/hive-common/node-http';
 import { createOathweaveVerifier, isOathweaveError } from '@hivemagnus/hive-common/oathweave';
 import { matchesSha256Digest } from '@hivemagnus/hive-common/secrets';
+import { parseAuditExportQuery, type AuditExportQuery } from '@hivemagnus/hive-common/audit';
 import { prepareContext, rebuildCheckpoint, validateCheckpoint, resolveSources, PrepareRequestSchema, ValidationRequestSchema, RecallRequestSchema,
   sha256 } from '@hivemagnus/emberfold';
 import { ServiceConfigSchema, configureProviders, requestAdapters, type ServiceConfig } from './config.js';
 import { createServiceMetrics } from './metrics.js';
+import { AUDIT_EXPORT_PATH, AUDIT_READ_PERMISSION, AuditTrail } from './audit.js';
 export * from './config.js';
+export { AUDIT_EXPORT_PATH, AUDIT_READ_PERMISSION, AUDIT_REFUSALS_PER_MINUTE, AUDIT_RETAINED_RECORDS, AuditTrail } from './audit.js';
 
 const Routes = ['/v1/prepare', '/v1/checkpoints/validate', '/v1/checkpoints/rebuild', '/v1/recall'] as const;
 type Route = (typeof Routes)[number];
+/** The audit action each API operation is recorded under. */
+const AuditActions: Record<Route, string> = { '/v1/prepare': 'context.prepare', '/v1/checkpoints/validate': 'checkpoint.validate',
+  '/v1/checkpoints/rebuild': 'checkpoint.rebuild', '/v1/recall': 'context.recall' };
 /** One structured line per API request. Bodies, tokens and query strings are never logged. */
 export type RequestLogRecord = { event: 'request'; operation: Route; status: number; duration_ms: number; request_id: string; trace_id: string;
   error?: string; execution?: { root: string; parent?: string; self?: string }; caller: Caller };
 /** Who was authenticated: the static service bearer, or an Oathweave service client. */
 export type Caller = { kind: 'static' } | { kind: 'service'; subject: string; client_id: string };
-export type ServerOptions = { /** The fetch used for Oathweave key discovery (tests). */ fetch?: typeof fetch };
+export type ServerOptions = { /** The fetch used for Oathweave key discovery (tests). */ fetch?: typeof fetch;
+  /** The audit trail to record into (tests); one is made when Oathweave is configured. */ audit?: AuditTrail };
 /** The default sink: HiveCommon structured JSON lines (with secret redaction) on stderr. */
 export function defaultRequestLog(): (record: Record<string, unknown>) => void {
   const logger = createLogger({ bindings: { service: 'emberfold' }, context: () => undefined, write: line => process.stderr.write(line + '\n') });
@@ -40,20 +47,41 @@ export function createEmberfoldServer(value: Partial<ServiceConfig> = {}, env: N
   const oathweave = config.oathweave;
   const verifier = oathweave ? createOathweaveVerifier({ issuer: oathweave.issuer, audience: oathweave.audience, jwksUrl: oathweave.jwks_url,
     accept: 'service', ...(oathweave.native_issuers ? { nativeIssuers: oathweave.native_issuers } : {}), ...(options.fetch ? { fetch: options.fetch } : {}) }) : undefined;
+  // The audit trail exists only with Oathweave: its export is read with an Oathweave service token, nothing else.
+  const audit = oathweave ? options.audit ?? new AuditTrail() : undefined;
   // The whole header is compared (exact `Bearer ` scheme and spacing), digest against digest, so neither length nor content leaks.
   const expected = sha256(`Bearer ${token}`);
-  const authenticate = async (header: string | undefined): Promise<Caller | { status: 401 | 403 | 503; error: string }> => {
-    if (matchesSha256Digest(header, expected)) return { kind: 'static' };
+  type Refusal = { status: 401 | 403 | 503; error: string; subject?: string; client_id?: string };
+  /** The caller, for the API and metrics (`scope`) or the audit export (`audit`, Oathweave service tokens only). */
+  const authenticate = async (header: string | undefined, need: 'scope' | 'audit' = 'scope'): Promise<Caller | Refusal> => {
+    if (need === 'scope' && matchesSha256Digest(header, expected)) return { kind: 'static' };
     if (!verifier || !header) return { status: 401, error: 'UNAUTHORIZED' };
     try {
       const principal = await verifier.verifyAuthorization(header, { accept: 'service' });
-      if (!principal.scopes.includes(oathweave!.scope) && !principal.permissions.includes(oathweave!.scope)) return { status: 403, error: 'FORBIDDEN' };
+      const required = need === 'audit' ? AUDIT_READ_PERMISSION : oathweave!.scope;
+      if (!principal.scopes.includes(required) && !principal.permissions.includes(required))
+        return { status: 403, error: 'FORBIDDEN', subject: principal.subject, client_id: principal.clientId };
       return { kind: 'service', subject: principal.subject, client_id: principal.clientId };
     } catch (error: unknown) {
       // Key discovery failing is not the caller's fault: fail closed with a retryable status.
       return isOathweaveError(error) && error.status === 503 ? { status: 503, error: 'AUTH_UNAVAILABLE' } : { status: 401, error: 'UNAUTHORIZED' };
     }
   };
+  const actorOf = (caller: Caller | Refusal): { type: 'service'; id: string; displayName?: string } => {
+    if ('kind' in caller && caller.kind === 'static') return { type: 'service', id: 'static-bearer' };
+    const subject = 'kind' in caller ? caller.subject : caller.subject;
+    const clientId = 'kind' in caller ? caller.client_id : caller.client_id;
+    // A refused token names no one: only a verified token's subject is recorded.
+    if (!subject) return { type: 'service', id: 'unknown' };
+    return { type: 'service', id: subject, ...(clientId && clientId !== subject ? { displayName: clientId } : {}) };
+  };
+  const authOf = (caller: Caller) => caller.kind === 'static' ? { auth: 'static' } : { auth: 'oathweave', client_id: caller.client_id };
+  audit?.record('config.load', 'success', { type: 'system', id: 'emberfold' }, {
+    config_sha256: sha256(JSON.stringify(config)), providers: providers.size, provider_ids: [...providers.keys()].join(',').slice(0, 512),
+    ...(config.default_provider_id ? { default_provider_id: config.default_provider_id } : {}),
+    audience: oathweave!.audience, scope: oathweave!.scope, host: config.host, port: config.port, concurrency: config.concurrency,
+    max_body_bytes: config.max_body_bytes, timeout_ms: config.timeout_ms, version: '0.8.1',
+  }, { type: 'config' });
   let active = 0;
   let closing = false;
   const requests = new Set<AbortController>();
@@ -74,12 +102,34 @@ export function createEmberfoldServer(value: Partial<ServiceConfig> = {}, env: N
     if (request.method === 'GET' && path === '/healthz') { send(response, 200, { status: 'ok', version: '0.8.1' }); return; }
     if (request.method === 'GET' && path === '/readyz') { send(response, closing ? 503 : 200, { ready: !closing, providers_configured: providers.size }); return; }
     if (await handleHealth(request, response, health)) return;
+    if (audit && request.method === 'GET' && path === AUDIT_EXPORT_PATH) {
+      const reader = await authenticate(request.headers.authorization, 'audit');
+      if ('error' in reader) {
+        audit.refused(actorOf(reader), { operation: AUDIT_EXPORT_PATH, status: reader.status, error: reader.error, request_id: context.requestId });
+        send(response, reader.status, { error: reader.error }); request.resume(); return;
+      }
+      let query: AuditExportQuery;
+      try { query = parseAuditExportQuery(new URL(request.url ?? '/', 'http://localhost').searchParams); } catch { send(response, 400, { error: 'INVALID_QUERY' }); return; }
+      const result = audit.page(query);
+      if (result.kind === 'invalid') { send(response, 400, { error: 'INVALID_QUERY' }); return; }
+      if (result.kind === 'expired') {
+        // Records were lost before this cursor: say so, never skip them silently.
+        log({ event: 'audit_export_gap', reason: result.reason, request_id: context.requestId });
+        send(response, 410, { error: 'CURSOR_EXPIRED', code: 'CURSOR_EXPIRED', reason: result.reason, earliest_available_cursor: result.earliestCursor });
+        return;
+      }
+      send(response, 200, result.page);
+      return;
+    }
     const route = Routes.find(candidate => candidate === path);
     const started = Date.now();
     // Every API answer is counted, including refusals; health and metrics scrapes are not.
     if (route) response.once('finish', () => metrics.request(route, response.statusCode, (Date.now() - started) / 1000));
     const caller = await authenticate(request.headers.authorization);
-    if ('error' in caller) { send(response, caller.status, { error: caller.error }); request.resume(); return; }
+    if ('error' in caller) {
+      audit?.refused(actorOf(caller), { operation: route ?? (path === '/metrics' ? '/metrics' : 'other'), status: caller.status, error: caller.error, request_id: context.requestId });
+      send(response, caller.status, { error: caller.error }); request.resume(); return;
+    }
     if (request.method === 'GET' && path === '/metrics') {
       response.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       response.end(metrics.render({ in_flight: active, ready: !closing }));
@@ -148,6 +198,10 @@ export function createEmberfoldServer(value: Partial<ServiceConfig> = {}, env: N
       const record: RequestLogRecord = { event: 'request', operation: route, status, duration_ms: Date.now() - started, request_id: context.requestId,
         trace_id: context.trace.traceId, ...(failure ? { error: failure } : {}), ...(execution ? { execution } : {}), caller };
       log(record);
+      // Who used the API for what: the operation, the caller and the answer. Never bodies, tokens or context.
+      audit?.record(AuditActions[route], status < 400 ? 'success' : 'failure', actorOf(caller), { ...authOf(caller), status,
+        duration_ms: record.duration_ms, request_id: context.requestId, ...(failure ? { error: failure } : {}),
+        ...(execution ? { execution_root: execution.root } : {}) }, { type: 'operation', id: route });
     }
   };
   const server = createServer((request, response) => {

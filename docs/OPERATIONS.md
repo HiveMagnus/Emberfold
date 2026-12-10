@@ -102,6 +102,12 @@ trace IDs, the error code if any, and the caller's `x-hive-execution` attributio
 (`root`, `parent`, `self`) when present. Attribution is never authority. Bodies,
 tokens and query strings are not logged.
 
+`oathweave.audience` is the one audience accepted on Oathweave tokens, `emberfold` when
+left out, so existing configurations change nothing. It is already configurable: a suite
+v4 Agent server sets `"audience": "emberfold@<serverId>"`, the audience Oathweave issues for
+that server. Emberfold reads it from the service configuration file, not from an
+`OATHWEAVE_AUDIENCE` environment variable.
+
 `GET /metrics` requires the service bearer token (in Prometheus, use
 `authorization: { credentials_file: ... }`). It exports
 `emberfold_requests_total{operation,status}`, the
@@ -146,6 +152,40 @@ needs (`HOME`, `PATH`, locale, temporary and XDG directories, CA and proxy setti
 and `CODEX_*`; `OPENAI_API_KEY` and `OPENAI_BASE_URL` only with `auth_mode: "apiKey"`),
 never the service token or other providers' credentials. The protocol is pinned by tests and verified
 against the installed binary. Reference: [official Codex app-server documentation](https://learn.chatgpt.com/docs/app-server).
+
+### Suite audit export
+
+With `oathweave` configured, `GET /v1/audit/export?after=<cursor>&limit=<n>` serves
+Emberfold's audit as HiveAuditRecord v1 pages for Cindertrace's collector, the contract
+HiveMem, HiveSkills, ChatterMost and the other suite products serve. It accepts only
+Oathweave service tokens for the configured `audience` that carry `emberfold:audit:read`
+in `scope` or `permissions`; the static bearer gets `401`, a token without the permission
+`403`. That permission does not open the API, and the API scope does not open the export.
+Register the collector's machine client (`cindertrace-audit-emberfold`) in Oathweave with
+Emberfold's audience and that permission. Without `oathweave` the path answers `404`
+as before and nothing is recorded.
+
+Pages are oldest first, `limit` 1 to 200 (default 100; more is held to 200), and
+`nextCursor` is opaque: pass it back as `after`; it is null only on an empty page.
+Records: `config.load` at every start (a SHA-256 of the parsed configuration, provider
+IDs, audience, scope and limits, so a configuration change shows as a new digest),
+one record per API call with the caller (`static-bearer`, or the Oathweave subject and
+client ID), the operation (`context.prepare`, `context.recall`, `checkpoint.validate`,
+`checkpoint.rebuild`), status, duration, request ID and execution root, and
+`request.denied` for refused credentials (at most 60 a minute; the number left out is
+carried as `suppressed` on the next one recorded, or on a record of its own at the next
+export read, so it is never lost when a flood stops). Health, metrics scrapes and export reads are
+not recorded. Records never carry bodies, history, prompts, summaries or tokens.
+
+Emberfold keeps no state, so the trail is in memory: the newest 10,000 records, and it
+starts again at every start. IDs and cursors carry a per-start boot ID
+(`emberfold:audit:<boot>.<n>`). Records the collector had not read before a restart, or
+that were pushed out, are gone, and the export says so instead of skipping them: a
+cursor from an earlier start, or one older than the records still kept, gets `410` with
+`code: "CURSOR_EXPIRED"`, `reason` (`restarted` or `retention`) and
+`earliest_available_cursor`, which resumes at the oldest available record in the current
+trail. The service also logs `audit_export_gap`. A cursor past the newest
+record gets `400`.
 
 ## Hermes plugin
 

@@ -3,6 +3,12 @@
 ## Unreleased
 
 - Rebuilds the suite container images with Node.js 26.15.0.
+- Adds the suite audit export, `GET /v1/audit/export` (HiveAuditRecord v1), for Cindertrace's
+  collector: Oathweave service tokens with `emberfold:audit:read` only. It records each start's
+  configuration digest, API use by caller and refused credentials, in memory (newest 10,000
+  records, reset at every start). A cursor that would skip records lost to a restart or to
+  the 10,000-record limit gets `410 CURSOR_EXPIRED` with a cursor that resumes at the oldest retained record. Without
+  `oathweave` configured nothing changes: the path is `404` and nothing is recorded. See [Operations](docs/OPERATIONS.md#suite-audit-export).
 
 ## [0.8.1] - 2026-12-04
 

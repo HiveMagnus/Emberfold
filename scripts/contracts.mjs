@@ -18,6 +18,13 @@ for (const [path, request, response] of [['/v1/prepare', 'PrepareRequest', 'Prep
 }
 for (const path of ['/healthz', '/readyz', '/health/live', '/health/ready']) paths[path] = { get: { responses: { 200: { description: 'Service metadata' }, 503: { description: 'Service is draining' } } } };
 paths['/metrics'] = { get: { security: [{ bearerAuth: [] }], responses: { 200: { description: 'Prometheus text exposition format', content: { 'text/plain': { schema: { type: 'string' } } } }, 401: { description: 'Unauthorized' } } } };
+// Suite audit export (HiveAuditRecord v1, shared with the suite through @hivemagnus/hive-common/audit). Only when Oathweave is configured.
+paths['/v1/audit/export'] = { get: { security: [{ bearerAuth: [] }], description: 'HiveAuditRecord v1 pages, oldest first, for Oathweave service tokens with emberfold:audit:read. Present only when Oathweave is configured.',
+  parameters: [{ name: 'after', in: 'query', required: false, schema: { type: 'string', pattern: '^[A-Za-z0-9._~:-]{1,512}$' } }, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 200, default: 100 } }],
+  responses: { 200: { description: 'One page: `data` (HiveAuditRecord v1) and `nextCursor`, null once caught up', content: { 'application/json': { schema: { type: 'object',
+    properties: { data: { type: 'array', maxItems: 200, items: { type: 'object' } }, nextCursor: { type: ['string', 'null'] } }, required: ['data', 'nextCursor'] } } } },
+    400: { description: 'Invalid query, or a cursor this export never issued or past the newest record' }, 401: { description: 'Unauthorized' }, 403: { description: 'emberfold:audit:read required' }, 404: { description: 'Oathweave not configured' },
+    410: { description: 'CURSOR_EXPIRED: records before the cursor were lost (restart or retention); earliest_available_cursor says where to resume' }, 503: { description: 'Key discovery unavailable' } } } };
 documents['contracts/openapi.json'] = { openapi: '3.1.0', info: { title: 'Emberfold', version: JSON.parse(await readFile('package.json', 'utf8')).version }, paths,
   components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } }, schemas: Object.fromEntries(Object.entries(schemas).map(([name, schema]) => [name, z.toJSONSchema(schema, { target: 'draft-2020-12', io: name === 'PrepareResult' ? 'output' : 'input' })])) } };
 await mkdir('contracts', { recursive: true });
