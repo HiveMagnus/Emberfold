@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rebuilds the suite container images with Node.js 26.15.0.
+
 ## [0.8.1] - 2026-12-04
 
 - Checkpoint hosts can read just the uncovered exchange tail and reuse source validation while their storage proves the checkpoint and its source are unchanged.
