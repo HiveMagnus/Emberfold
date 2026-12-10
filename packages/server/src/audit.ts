@@ -22,13 +22,18 @@ const PRODUCT = 'emberfold';
 type Actor = HiveAuditRecord['actor'];
 type Entry = { seq: number; record: HiveAuditRecord };
 type Details = Record<string, HiveAuditScalar>;
+/** What an export read gets: a page, or why not. */
+export type AuditTrailPage =
+  | { kind: 'page'; page: HiveAuditPage }
+  | { kind: 'expired'; reason: 'restarted' | 'retention'; earliestCursor: string }
+  | { kind: 'invalid' };
 
 /**
  * Emberfold's audit trail: what it does for whom, in memory. Emberfold keeps no state of its own,
  * so the trail starts again at every start, under a new boot ID. Record IDs and cursors carry the
- * boot ID: a cursor from an earlier start reads the new trail from its beginning, which opens with
- * the `config.load` record of that start. Records the collector had not read before a restart are
- * gone, as are records past the newest {@link AUDIT_RETAINED_RECORDS}.
+ * boot ID. Records the collector had not read before a restart are gone, as are records past the
+ * newest {@link AUDIT_RETAINED_RECORDS}; a cursor that would skip any gets `410` with the cursor to
+ * resume from (for a restart, the new trail's beginning, its `config.load` record).
  */
 export class AuditTrail {
   readonly boot: string;
@@ -36,6 +41,8 @@ export class AuditTrail {
   readonly #retained: number;
   readonly #now: () => number;
   #seq = 0;
+  /** The highest sequence no longer kept: a cursor below it would skip records. */
+  #floor = 0;
   #window = { start: 0, recorded: 0, suppressed: 0 };
 
   constructor(options: { retained?: number; now?: () => number; boot?: string } = {}) {
@@ -52,13 +59,17 @@ export class AuditTrail {
       id: auditRecordId(PRODUCT, `${this.boot}.${seq}`), product: PRODUCT, occurredAt: new Date(this.#now()).toISOString(),
       action, outcome, actor, ...(target ? { target } : {}), details,
     } });
-    if (this.#entries.length > this.#retained) this.#entries.splice(0, this.#entries.length - this.#retained);
+    if (this.#entries.length > this.#retained) {
+      const dropped = this.#entries.splice(0, this.#entries.length - this.#retained);
+      this.#floor = Math.max(this.#floor, dropped.at(-1)!.seq);
+    }
   }
 
   /**
    * Record a refused request, at most {@link AUDIT_REFUSALS_PER_MINUTE} a minute so a flood of bad
-   * credentials cannot push real records out of the trail. The first one recorded after a full
-   * minute carries how many were left out (`suppressed`).
+   * credentials cannot push real records out of the trail. The ones left out are counted
+   * (`suppressed`) on the next refusal recorded, or on a record of their own at the next export
+   * read, so a count is never lost when a flood stops.
    */
   refused(actor: Actor, details: Details): void {
     const now = this.#now();
@@ -70,28 +81,38 @@ export class AuditTrail {
     this.record('request.denied', 'failure', actor, suppressed ? { ...details, suppressed } : details);
   }
 
-  /** Where a page starts: after `seq` of this start (0: its beginning); undefined for a cursor never issued. */
-  #after(query: AuditExportQuery): { seq: number; earlierStart: boolean } | undefined {
-    if (!query.after) return { seq: 0, earlierStart: false };
-    const match = typeof query.after.id === 'string' && query.after.at === undefined ? /^([a-f0-9]{12})\.(\d{1,15})$/.exec(query.after.id) : null;
-    if (!match) return undefined;
-    return match[1] === this.boot ? { seq: Number(match[2]), earlierStart: false } : { seq: 0, earlierStart: true };
+  /** Record the refusals left out since the last one recorded, if any. */
+  flushSuppressed(): void {
+    const suppressed = this.#window.suppressed;
+    if (!suppressed) return;
+    this.#window.suppressed = 0;
+    this.record('request.denied', 'failure', { type: 'service', id: 'unknown' }, { suppressed, error: 'REFUSALS_NOT_RECORDED' });
   }
 
   /**
-   * One export page, oldest first. Undefined for a cursor this export never issued. `onGap` is
-   * called when the cursor names records that are no longer kept (an earlier start, or records
-   * pushed out of the trail).
+   * One export page, oldest first. The export never skips records silently: a cursor from an
+   * earlier start (`restarted`), or one older than the records still kept (`retention`), is
+   * `expired`, with the cursor to resume from, and the caller answers 410. A cursor this export
+   * never issued, or one past the newest record, is `invalid` (400).
    */
-  page(query: AuditExportQuery, onGap: () => void = () => {}): HiveAuditPage | undefined {
-    const position = this.#after(query);
-    if (!position) return undefined;
-    const after = position.seq;
-    const oldest = this.#entries[0]?.seq;
-    if (position.earlierStart || (oldest !== undefined && after < oldest - 1)) onGap();
+  page(query: AuditExportQuery): AuditTrailPage {
+    this.flushSuppressed();
+    let after = 0;
+    if (query.after) {
+      const match = typeof query.after.id === 'string' && query.after.at === undefined ? /^([a-f0-9]{12})\.(\d{1,15})$/.exec(query.after.id) : null;
+      if (!match) return { kind: 'invalid' };
+      if (match[1] !== this.boot) return { kind: 'expired', reason: 'restarted', earliestCursor: this.#cursor(0) };
+      after = Number(match[2]);
+      if (after > this.#seq) return { kind: 'invalid' };
+      if (after < this.#floor) return { kind: 'expired', reason: 'retention', earliestCursor: this.#cursor(this.#floor) };
+    }
     const start = this.#entries.findIndex(entry => entry.seq > after);
     const rows = start === -1 ? [] : this.#entries.slice(start, start + query.limit);
-    return auditExportPage(rows, { limit: query.limit, toRecord: entry => entry.record,
-      position: entry => ({ id: `${this.boot}.${entry.seq}` }), encodeCursor: encodeAuditCursor });
+    return { kind: 'page', page: auditExportPage(rows, { limit: query.limit, toRecord: entry => entry.record,
+      position: entry => ({ id: `${this.boot}.${entry.seq}` }) }) };
+  }
+
+  #cursor(seq: number): string {
+    return encodeAuditCursor({ id: `${this.boot}.${seq}` });
   }
 }

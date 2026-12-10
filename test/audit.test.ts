@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Server } from 'node:http';
 import { createSign, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { validateHiveAuditPage, type HiveAuditPage } from '@hivemagnus/hive-common/audit';
+import { decodeAuditCursor, validateHiveAuditPage, type HiveAuditPage } from '@hivemagnus/hive-common/audit';
 import { AUDIT_REFUSALS_PER_MINUTE, AuditTrail, createEmberfoldServer, type ServiceConfig } from '../packages/server/src/index.js';
 import { fixture } from './fixtures.js';
 
@@ -53,7 +53,7 @@ describe('suite audit export', () => {
     expect((await recall(url, `Bearer ${token}`)).status).toBe(200);
     const response = await fetch(url + '/v1/audit/export', { headers: { Authorization: `Bearer ${token}` } });
     expect([response.status, await response.json()]).toEqual([404, { error: 'NOT_FOUND' }]);
-    expect(audit.page({ after: undefined, limit: 200 })).toEqual({ data: [], nextCursor: null });
+    expect(audit.page({ after: undefined, limit: 200 })).toEqual({ kind: 'page', page: { data: [], nextCursor: null } });
   });
 
   it('accepts only Oathweave service tokens with emberfold:audit:read', async () => {
@@ -100,7 +100,7 @@ describe('suite audit export', () => {
     expect(page.data.every(record => record.id.startsWith('emberfold:audit:') && record.product === 'emberfold')).toBe(true);
   });
 
-  it('pages with an opaque cursor, and a cursor from an earlier start reads the new trail from its beginning', async () => {
+  it('pages with an opaque cursor, and answers 410 with where to resume for a cursor from an earlier start', async () => {
     const audit = new AuditTrail({ boot: 'aaaaaaaaaaaa' });
     const { url, logs } = await serve({ oathweave }, audit);
     for (let index = 0; index < 3; index++) await recall(url, `Bearer ${token}`);
@@ -112,12 +112,17 @@ describe('suite audit export', () => {
 
     const restarted = new AuditTrail({ boot: 'bbbbbbbbbbbb' });
     const second = await serve({ oathweave }, restarted);
-    const after = await exportPage(second.url, `?after=${rest.nextCursor}`);
+    const gone = await fetch(`${second.url}/v1/audit/export?after=${rest.nextCursor}`, { headers: { Authorization: `Bearer ${sign({})}` } });
+    expect(gone.status).toBe(410);
+    const expired = await gone.json() as { code: string; reason: string; earliest_available_cursor: string };
+    expect(expired).toMatchObject({ code: 'CURSOR_EXPIRED', reason: 'restarted' });
+    const after = await exportPage(second.url, `?after=${expired.earliest_available_cursor}`);
     expect(after.data.map(record => record.action)).toEqual(['config.load']);
     expect(after.data[0]!.id).toBe('emberfold:audit:bbbbbbbbbbbb.1');
     expect(second.logs).toContainEqual(expect.objectContaining({ event: 'audit_export_gap' }));
     expect(logs).not.toContainEqual(expect.objectContaining({ event: 'audit_export_gap' }));
-    for (const query of ['?after=not-a-cursor', '?limit=0', `?after=${Buffer.from(JSON.stringify({ i: 4 })).toString('base64url')}`]) {
+    const ahead = Buffer.from(JSON.stringify({ i: 'aaaaaaaaaaaa.99' })).toString('base64url');
+    for (const query of ['?after=not-a-cursor', '?limit=0', `?after=${Buffer.from(JSON.stringify({ i: 4 })).toString('base64url')}`, `?after=${ahead}`]) {
       const response = await fetch(`${url}/v1/audit/export${query}`, { headers: { Authorization: `Bearer ${sign({})}` } });
       expect([query, response.status]).toEqual([query, 400]);
     }
@@ -125,24 +130,42 @@ describe('suite audit export', () => {
 });
 
 describe('audit trail', () => {
-  it('keeps the newest records only', () => {
+  const data = (result: ReturnType<AuditTrail['page']>) => {
+    if (result.kind !== 'page') throw new Error(`expected a page, got ${result.kind}`);
+    return result.page.data;
+  };
+  it('keeps the newest records only and refuses a cursor that would skip the ones pushed out', () => {
     const trail = new AuditTrail({ retained: 3, boot: 'cccccccccccc' });
     for (let index = 0; index < 5; index++) trail.record('context.recall', 'success', { type: 'service', id: 'static-bearer' }, {});
-    let gap = false;
-    const page = trail.page({ after: { id: 'cccccccccccc.1' }, limit: 200 }, () => { gap = true; });
-    expect(page!.data.map(record => record.id)).toEqual(['emberfold:audit:cccccccccccc.3', 'emberfold:audit:cccccccccccc.4', 'emberfold:audit:cccccccccccc.5']);
-    expect(gap).toBe(true);
+    expect(data(trail.page({ after: undefined, limit: 200 })).map(record => record.id))
+      .toEqual(['emberfold:audit:cccccccccccc.3', 'emberfold:audit:cccccccccccc.4', 'emberfold:audit:cccccccccccc.5']);
+    const expired = trail.page({ after: { id: 'cccccccccccc.1' }, limit: 200 });
+    expect(expired).toMatchObject({ kind: 'expired', reason: 'retention' });
+    // Resuming where it says, the next page starts at the oldest record kept.
+    const resume = decodeAuditCursor((expired as { earliestCursor: string }).earliestCursor)!;
+    expect(resume).toEqual({ id: 'cccccccccccc.2' });
+    expect(data(trail.page({ after: resume, limit: 1 })).map(record => record.id)).toEqual(['emberfold:audit:cccccccccccc.3']);
+    expect(trail.page({ after: { id: 'cccccccccccc.6' }, limit: 200 })).toEqual({ kind: 'invalid' });
   });
 
   it('records at most a minute\'s share of refusals and counts the rest on the next one', () => {
     let now = 1_000_000;
     const trail = new AuditTrail({ now: () => now });
     for (let index = 0; index < AUDIT_REFUSALS_PER_MINUTE + 25; index++) trail.refused({ type: 'service', id: 'unknown' }, { status: 401 });
-    expect(trail.page({ after: undefined, limit: 200 })!.data).toHaveLength(AUDIT_REFUSALS_PER_MINUTE);
     now += 60_000;
     trail.refused({ type: 'service', id: 'unknown' }, { status: 401 });
-    const data = trail.page({ after: undefined, limit: 200 })!.data;
-    expect(data).toHaveLength(AUDIT_REFUSALS_PER_MINUTE + 1);
-    expect(data.at(-1)!.details).toMatchObject({ suppressed: 25 });
+    const records = data(trail.page({ after: undefined, limit: 200 }));
+    expect(records).toHaveLength(AUDIT_REFUSALS_PER_MINUTE + 1);
+    expect(records.at(-1)!.details).toMatchObject({ suppressed: 25 });
+  });
+
+  it('records the refusals left out at the next export read when the flood stops', () => {
+    const trail = new AuditTrail({ now: () => 1_000_000 });
+    for (let index = 0; index < AUDIT_REFUSALS_PER_MINUTE + 7; index++) trail.refused({ type: 'service', id: 'unknown' }, { status: 401 });
+    const records = data(trail.page({ after: undefined, limit: 200 }));
+    expect(records).toHaveLength(AUDIT_REFUSALS_PER_MINUTE + 1);
+    expect(records.at(-1)).toMatchObject({ action: 'request.denied', outcome: 'failure', details: { suppressed: 7, error: 'REFUSALS_NOT_RECORDED' } });
+    // Counted once only.
+    expect(data(trail.page({ after: undefined, limit: 200 }))).toHaveLength(AUDIT_REFUSALS_PER_MINUTE + 1);
   });
 });

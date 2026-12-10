@@ -381,7 +381,7 @@
             }
           },
           "400": {
-            "description": "Invalid query or cursor"
+            "description": "Invalid query, or a cursor this export never issued or past the newest record"
           },
           "401": {
             "description": "Unauthorized"
@@ -391,6 +391,9 @@
           },
           "404": {
             "description": "Oathweave not configured"
+          },
+          "410": {
+            "description": "CURSOR_EXPIRED: records before the cursor were lost (restart or retention); earliest_available_cursor says where to resume"
           },
           "503": {
             "description": "Key discovery unavailable"

@@ -110,9 +110,15 @@ export function createEmberfoldServer(value: Partial<ServiceConfig> = {}, env: N
       }
       let query: AuditExportQuery;
       try { query = parseAuditExportQuery(new URL(request.url ?? '/', 'http://localhost').searchParams); } catch { send(response, 400, { error: 'INVALID_QUERY' }); return; }
-      const page = audit.page(query, () => log({ event: 'audit_export_gap', request_id: context.requestId }));
-      if (!page) { send(response, 400, { error: 'INVALID_QUERY' }); return; }
-      send(response, 200, page);
+      const result = audit.page(query);
+      if (result.kind === 'invalid') { send(response, 400, { error: 'INVALID_QUERY' }); return; }
+      if (result.kind === 'expired') {
+        // Records were lost before this cursor: say so, never skip them silently.
+        log({ event: 'audit_export_gap', reason: result.reason, request_id: context.requestId });
+        send(response, 410, { error: 'CURSOR_EXPIRED', code: 'CURSOR_EXPIRED', reason: result.reason, earliest_available_cursor: result.earliestCursor });
+        return;
+      }
+      send(response, 200, result.page);
       return;
     }
     const route = Routes.find(candidate => candidate === path);

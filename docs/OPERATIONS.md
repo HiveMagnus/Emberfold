@@ -172,16 +172,20 @@ IDs, audience, scope and limits, so a configuration change shows as a new digest
 one record per API call with the caller (`static-bearer`, or the Oathweave subject and
 client ID), the operation (`context.prepare`, `context.recall`, `checkpoint.validate`,
 `checkpoint.rebuild`), status, duration, request ID and execution root, and
-`request.denied` for refused credentials (at most 60 a minute; the next one recorded
-carries `suppressed`, the number left out). Health, metrics scrapes and export reads are
+`request.denied` for refused credentials (at most 60 a minute; the number left out is
+carried as `suppressed` on the next one recorded, or on a record of its own at the next
+export read, so it is never lost when a flood stops). Health, metrics scrapes and export reads are
 not recorded. Records never carry bodies, history, prompts, summaries or tokens.
 
 Emberfold keeps no state, so the trail is in memory: the newest 10,000 records, and it
 starts again at every start. IDs and cursors carry a per-start boot ID
-(`emberfold:audit:<boot>.<n>`); a cursor from an earlier start reads the new trail from
-its `config.load` record. Records the collector had not read before a restart, or that
-were pushed out, are gone; the service logs `audit_export_gap` when a cursor points
-before what it still holds.
+(`emberfold:audit:<boot>.<n>`). Records the collector had not read before a restart, or
+that were pushed out, are gone, and the export says so instead of skipping them: a
+cursor from an earlier start, or one older than the records still kept, gets `410` with
+`code: "CURSOR_EXPIRED"`, `reason` (`restarted` or `retention`) and
+`earliest_available_cursor`, the cursor to resume from (after a restart, the new trail's
+`config.load`). The service also logs `audit_export_gap`. A cursor past the newest
+record gets `400`.
 
 ## Hermes plugin
 
