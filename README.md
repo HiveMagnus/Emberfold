@@ -23,7 +23,7 @@ suite's `full` profile runs the service image; the library and CLI work on their
 
 ## Install
 
-The three packages are published on npm at the same version (currently `0.8.1`):
+The three packages are published on npm at the same version (currently `0.9.0`):
 
 ```bash
 npm install @hivemagnus/emberfold            # library

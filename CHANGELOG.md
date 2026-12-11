@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.9.0] - 2026-12-11
+
 - Rebuilds the suite container images with Node.js 26.15.0.
 - Adds the suite audit export, `GET /v1/audit/export` (HiveAuditRecord v1), for Cindertrace's
   collector: Oathweave service tokens with `emberfold:audit:read` only. It records each start's

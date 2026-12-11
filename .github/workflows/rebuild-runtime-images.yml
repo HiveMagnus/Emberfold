@@ -24,4 +24,4 @@ jobs:
     with:
       node-version: '26.15.0'
       images: >-
-        [{"name":"emberfold","version":"0.8.1","file":"Dockerfile"}]
+        [{"name":"emberfold","version":"0.9.0","file":"Dockerfile"}]

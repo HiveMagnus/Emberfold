@@ -1,5 +1,5 @@
 {
-  "name": "@hivemagnus/emberfold", "version": "0.8.1", "type": "module",
+  "name": "@hivemagnus/emberfold", "version": "0.9.0", "type": "module",
   "description": "Portable, inspectable context continuity for agents",
   "license": "Apache-2.0", "author": "ChefTaco",
   "repository": { "type": "git", "url": "git+https://github.com/HiveMagnus/Emberfold.git", "directory": "packages/core" },

@@ -80,13 +80,13 @@ export function createEmberfoldServer(value: Partial<ServiceConfig> = {}, env: N
     config_sha256: sha256(JSON.stringify(config)), providers: providers.size, provider_ids: [...providers.keys()].join(',').slice(0, 512),
     ...(config.default_provider_id ? { default_provider_id: config.default_provider_id } : {}),
     audience: oathweave!.audience, scope: oathweave!.scope, host: config.host, port: config.port, concurrency: config.concurrency,
-    max_body_bytes: config.max_body_bytes, timeout_ms: config.timeout_ms, version: '0.8.1',
+    max_body_bytes: config.max_body_bytes, timeout_ms: config.timeout_ms, version: '0.9.0',
   }, { type: 'config' });
   let active = 0;
   let closing = false;
   const requests = new Set<AbortController>();
   const metrics = createServiceMetrics();
-  const health = createHealth({ service: 'emberfold', version: '0.8.1',
+  const health = createHealth({ service: 'emberfold', version: '0.9.0',
     checks: [{ name: 'accepting', check: () => ({ ok: !closing, details: { providers_configured: providers.size } }) }] });
   const send = (response: ServerResponse, status: number, body: unknown): void => {
     if (!response.destroyed && !response.writableEnded) {
@@ -99,7 +99,7 @@ export function createEmberfoldServer(value: Partial<ServiceConfig> = {}, env: N
     if (request.headers.origin) { send(response, 403, { error: 'ORIGIN_REJECTED' }); return; }
     const path = pathOf(request);
     // Health answers by path, whatever the query string. The original `/healthz` and `/readyz` bodies are kept.
-    if (request.method === 'GET' && path === '/healthz') { send(response, 200, { status: 'ok', version: '0.8.1' }); return; }
+    if (request.method === 'GET' && path === '/healthz') { send(response, 200, { status: 'ok', version: '0.9.0' }); return; }
     if (request.method === 'GET' && path === '/readyz') { send(response, closing ? 503 : 200, { ready: !closing, providers_configured: providers.size }); return; }
     if (await handleHealth(request, response, health)) return;
     if (audit && request.method === 'GET' && path === AUDIT_EXPORT_PATH) {
