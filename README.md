@@ -154,3 +154,8 @@ production data is modified. CI pins the reviewed Ardent revision; see
 
 Extracted from [Magnus / Ardent](https://github.com/HiveMagnus/Magnus).
 See [NOTICE](NOTICE) and [Apache-2.0 license](LICENSE).
+
+## Community
+
+Ask usage questions and share examples in [Hive Discussions](https://github.com/HiveMagnus/Hive/discussions).
+For a reproducible bug, [open an issue in Emberfold](https://github.com/HiveMagnus/Emberfold/issues/new/choose).
