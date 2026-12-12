@@ -36,6 +36,15 @@ against a packed candidate; CI pins the reviewed Ardent commit.
 - Run `npm run verify` before committing. Add regression coverage for behavior and security changes.
 - Use Conventional Commits and versioned, exact package dependencies. Never overwrite published versions or release tags.
 
+## Stable release policy
+
+- Batch routine fixes into weekly patches and features into monthly minor releases.
+  Skip empty releases. Follow SemVer for breaking changes.
+- Expedite critical security fixes and repairs for broken installation or authentication.
+  Keep all required reviews, tests, signatures and publishing approvals.
+- Merge documentation and housekeeping to `main` without cutting a release.
+- Test exact `main` commits privately without public tags or publication. Never move release tags.
+
 ## Release path
 
 A `v*` tag runs `.github/workflows/publish.yml`: `npm run verify`, npm trusted publishing of
