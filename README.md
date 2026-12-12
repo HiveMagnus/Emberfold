@@ -1,8 +1,21 @@
 # Emberfold
 
-[Project site: UI previews and installation walkthroughs](https://hivemagnus.com/).
+Emberfold helps developers carry conversation context between local and hosted agents.
 
-Portable, inspectable context continuity for local and hosted agents.
+```console
+$ npx --yes @hivemagnus/emberfold-cli --help
+emberfold prepare|inspect|rebuild|recall --input FILE|- [--output FILE] [--config FILE] [--dry-run]
+emberfold serve --config FILE [--allow-non-loopback]
+```
+
+**Try it on its own.** Use `npx --yes @hivemagnus/emberfold-cli --help` to explore the CLI without starting a service.
+
+**In Hive 4.** The full Agent server profile includes Emberfold. Ops manages the installation link.
+
+[Hive:Magnus](https://hivemagnus.com/) · [Emberfold guide](https://hivemagnus.com/guides/emberfold.md)
+
+## What carries forward
+
 Emberfold prepares what an agent carries into its next model request: recent
 conversation, decisions, corrections, unresolved work, exact protected passages,
 and references back to original sources.
