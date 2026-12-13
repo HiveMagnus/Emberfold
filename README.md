@@ -36,7 +36,7 @@ suite's `full` profile runs the service image; the library and CLI work on their
 
 ## Install
 
-The three packages are published on npm at the same version (currently `0.9.0`):
+The three packages are published on npm at the same version (currently `0.10.0`):
 
 ```bash
 npm install @hivemagnus/emberfold            # library
@@ -167,6 +167,32 @@ production data is modified. CI pins the reviewed Ardent revision; see
 
 Extracted from [Magnus / Ardent](https://github.com/HiveMagnus/Magnus).
 See [NOTICE](NOTICE) and [Apache-2.0 license](LICENSE).
+
+## Evidence for a field revision
+
+The optional library function `selectRevisionEvidence(request, history)` retrieves exact
+passages for a caller-selected revision. The host resolves identity, permissions, field
+ownership, expiry and the current head first. Pass only authorized original messages from
+that conversation. The selector follows explicit dependencies, such as a proposal cited by
+a later acceptance. It returns the source spans in transcript order, with each role,
+message ID, revision, full-source SHA-256 and UTF-16 offsets. The result is historical
+and unverified. A source hash alone grants no access or permission.
+
+```ts
+import { selectRevisionEvidence, sha256 } from '@hivemagnus/emberfold';
+const message = { id: 'm1', role: 'user', content: 'Use the den.' };
+const evidence = selectRevisionEvidence({
+  namespace: 'example:task', field: 'room', head: 'r1', max_tokens: 512,
+  revisions: [{
+    namespace: 'example:task', field: 'room', revision: 'r1',
+    source: { message_id: 'm1', role: 'user', source_sha256: sha256(message.content), start: 8, end: 11 }
+  }]
+}, [message]);
+```
+
+Missing sources, changed text or roles, cross-field links, cycles, forward references and
+insufficient budget fail the entire selection. The estimate covers the returned spans.
+This library call does not alter checkpoints, call a provider or change default context fitting.
 
 ## Community
 
