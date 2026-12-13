@@ -36,7 +36,7 @@ suite's `full` profile runs the service image; the library and CLI work on their
 
 ## Install
 
-The three packages are published on npm at the same version (currently `0.10.0`):
+The three packages are published on npm at the same version (currently `0.11.0`):
 
 ```bash
 npm install @hivemagnus/emberfold            # library
@@ -198,3 +198,9 @@ This library call does not alter checkpoints, call a provider or change default 
 
 Ask usage questions and share examples in [Hive Discussions](https://github.com/HiveMagnus/Hive/discussions).
 For a reproducible bug, [open an issue in Emberfold](https://github.com/HiveMagnus/Emberfold/issues/new/choose).
+
+For suspected drift, `selectRevisionReview({ ...request, previous }, history)`
+selects a particular earlier revision alongside the current head. The caller
+authorizes the pair. Both paths must belong to the same field and namespace,
+and their combined evidence must fit the supplied budget. A missing earlier
+source fails the review. No unrelated history is included.

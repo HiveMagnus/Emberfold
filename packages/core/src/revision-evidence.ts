@@ -46,3 +46,24 @@ export function selectRevisionEvidence(request: RevisionEvidenceRequest, history
   if (tokens > input.max_tokens) throw Error('EVIDENCE_BUDGET_EXCEEDED');
   return { spans, estimated_tokens: tokens, historical_status: 'historical_unverified' as const };
 }
+
+const review = selection.extend({ previous: key.nullable() });
+export type RevisionReviewRequest = z.input<typeof review>;
+
+/** Compare a host-authorized current revision and one explicitly selected predecessor.
+ * Return a single chronological set. Fail the entire request if either branch is unavailable. */
+export function selectRevisionReview(request: RevisionReviewRequest, history: unknown) {
+  const { previous, ...input } = review.parse(request);
+  const messages = z.array(MessageSchema).parse(history);
+  const current = selectRevisionEvidence(input, messages);
+  if (!previous) return { ...current, head: input.head, previous };
+  const prior = selectRevisionEvidence({ ...input, head: previous }, messages);
+  const position = new Map(messages.map((m, i) => [m.id, i]));
+  const order = (span: typeof current.spans[number]): number => position.get(span.message_id)!;
+  if (order(prior.spans.at(-1)!) >= order(current.spans.at(-1)!)) throw Error('EVIDENCE_ORDER_INVALID');
+  const spans = [...new Map([...prior.spans, ...current.spans].map(s => [s.revision, s])).values()]
+    .sort((a, b) => order(a) - order(b) || a.start - b.start);
+  const tokens = tokenEstimate(spans);
+  if (tokens > input.max_tokens) throw Error('EVIDENCE_BUDGET_EXCEEDED');
+  return { ...current, spans, estimated_tokens: tokens, head: input.head, previous };
+}

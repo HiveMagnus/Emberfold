@@ -24,3 +24,15 @@ test('reject stale, absent, cross-field, cross-namespace and cyclic evidence', (
     expect(() => selectRevisionEvidence({...request,revisions},history)).toThrow();
   }
 });
+
+import { selectRevisionReview } from '../packages/core/src/index.js';
+test('review retrieves just one earlier branch, checking combined budget, dependency order and revoked references', () => {
+  const r = { ...request, previous: 'prior' };
+  const evidence = selectRevisionReview(r, history);
+  expect(evidence.spans.map(s => s.revision)).toEqual(['prior', 'offer', 'accept']);
+  expect(selectRevisionReview({ ...r, previous: 'offer' }, history).spans).toHaveLength(2);
+  expect(() => selectRevisionReview({ ...r, max_tokens: evidence.estimated_tokens - 1 }, history)).toThrow(/BUDGET/);
+  expect(() => selectRevisionReview({ ...r, head: 'prior', previous: 'accept' }, history)).toThrow(/ORDER/);
+  expect(() => selectRevisionReview(r, history.slice(1))).toThrow(/UNAVAILABLE/);
+  expect(() => selectRevisionReview({ ...r, revisions: r.revisions.map(x => x.revision === 'prior' ? { ...x, field: 'genre' } : x) }, history)).toThrow(/SCOPE/);
+});

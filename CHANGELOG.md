@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## [0.11.0] - 2026-12-13
+
+- Review targeted current and historical evidence within a shared token budget.
+
 ## [0.10.0] - 2026-12-13
 
 - Add optional revision evidence selection with scoped citations, source validation and an explicit token budget.
