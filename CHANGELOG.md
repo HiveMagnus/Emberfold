@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## [0.10.0] - 2026-12-13
+
+- Add optional revision evidence selection with scoped citations, source validation and an explicit token budget.
+
 ## [0.9.0] - 2026-12-11
 
 - Rebuilds the suite container images with Node.js 26.15.0.
