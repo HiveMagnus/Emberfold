@@ -7,5 +7,5 @@
   "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
   "files": ["dist", "LICENSE", "NOTICE", "README.md"], "publishConfig": { "access": "public" },
   "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc -p tsconfig.json --noEmit" },
-  "dependencies": { "@hivemagnus/emberfold": "0.11.0", "@hivemagnus/hive-common": "0.12.2", "zod": "4.6.7" }
+  "dependencies": { "@hivemagnus/emberfold": "0.11.0", "@hivemagnus/hive-common": "0.13.0", "zod": "4.6.7" }
 }
