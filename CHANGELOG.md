@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## [0.11.1] - 2026-12-16
+
+- Update the HTTP service to HiveCommon 0.13.0. The library, CLI and service remain versioned together.
+
 ## [0.11.0] - 2026-12-13
 
 - Review targeted current and historical evidence within a shared token budget.
