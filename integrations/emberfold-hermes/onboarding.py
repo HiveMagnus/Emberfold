@@ -40,7 +40,7 @@ def configure_parser(parser):
             command.add_argument("--expected-head")
 
 
-def _emit(value, json_output=False):
+def _emit(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
@@ -271,9 +271,8 @@ def session_command(args, ctx):
                         "next": "Use --apply --expected-head HEAD, then /compress in the same session"}
             if args.expected_head != checkpoint["id"]:
                 raise EmberfoldError("REBUILD_HEAD_MISMATCH")
-            if checkpoint:
-                private_json(data_path() / (digest(engine.namespace) + ".rebuild.json"), {
-                    "version": 1, "expected_head": checkpoint["id"], "settings_sha256": digest(engine.settings)})
+            private_json(data_path() / (digest(engine.namespace) + ".rebuild.json"), {
+                "version": 1, "expected_head": checkpoint["id"], "settings_sha256": digest(engine.settings)})
             return {"queued": True, "published": False, "next": "Run /compress in this session; Hermes owns the commit"}
         if args.emberfold_command == "protect":
             if database.get_compression_lock_holder(args.session):
@@ -311,7 +310,7 @@ def handle_cli(args, ctx):
             result = rollback(args)
         else:
             result = session_command(args, ctx)
-        _emit(result, args.json)
+        _emit(result)
         return 0
     except Exception as error:
         print(canonical({"error": str(error).split(":", 1)[0], "detail": str(error) if isinstance(error, EmberfoldError) else "Operation failed; history was not replaced"}), file=sys.stderr)
