@@ -69,8 +69,7 @@ export function createEmberfoldServer(value: Partial<ServiceConfig> = {}, env: N
   };
   const actorOf = (caller: Caller | Refusal): { type: 'service'; id: string; displayName?: string } => {
     if ('kind' in caller && caller.kind === 'static') return { type: 'service', id: 'static-bearer' };
-    const subject = 'kind' in caller ? caller.subject : caller.subject;
-    const clientId = 'kind' in caller ? caller.client_id : caller.client_id;
+    const { subject, client_id: clientId } = caller;
     // A refused token names no one: only a verified token's subject is recorded.
     if (!subject) return { type: 'service', id: 'unknown' };
     return { type: 'service', id: subject, ...(clientId && clientId !== subject ? { displayName: clientId } : {}) };
