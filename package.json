@@ -15,7 +15,7 @@
     "hermes:build": "tsc -p integrations/emberfold-hermes/tsconfig.json",
     "hermes:test": "npm run hermes:build && python3 -m unittest discover -s integrations/emberfold-hermes/tests -v",
     "hermes:pack": "node scripts/hermes-package-check.mjs",
-    "lint": "eslint packages test integrations/emberfold-hermes/src",
+    "lint": "eslint packages test scripts integrations/emberfold-hermes/src",
     "contracts:write": "node scripts/contracts.mjs --write",
     "contracts:check": "node scripts/contracts.mjs",
     "check:doc-versions": "node scripts/check-doc-versions.mjs",

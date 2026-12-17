@@ -33,7 +33,7 @@ export type AttentionReason = z.infer<typeof AttentionReasonSchema>;
 
 const Sha = z.string().regex(/^[a-f0-9]{64}$/);
 const BudgetPoint = z.object({ limitChars: z.number().int().positive(), sizeChars: z.number().int().nonnegative() }).strict();
-export const AttentionSourceSchema = z.object({
+const AttentionSourceSchema = z.object({
   index: z.number().int().nonnegative(),
   role: z.enum(['system', 'user', 'assistant', 'tool']),
   sha256: Sha,
