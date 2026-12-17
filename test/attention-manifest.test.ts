@@ -73,6 +73,10 @@ describe('attention manifest', () => {
     const shortened = JSON.parse(fitted.messages[tool.outputIndex!]!.content!) as { journal_sha256: string; excerpt: string };
     expect(shortened.journal_sha256).toBe(tool.contentSha256);
     expect(shortened.excerpt).toBe(messages[10]!.content!.slice(tool.segments![0]!.start, tool.segments![0]!.end));
+    // The size recorded before truncation is the serialized length of that prompt: the output with the result unshortened.
+    const untruncated = fitted.messages.map((message, index) => index === tool.outputIndex ? { ...message, content: messages[10]!.content } : message);
+    expect(manifest.budget.truncation!.sizeChars).toBe(JSON.stringify(untruncated).length);
+    expect(manifest.budget.originalChars).toBe(before.length);
 
     // Dropped candidates and possibly neglected tool or user content are listed explicitly.
     expect(manifest.dropped.map(row => [row.index, row.disposition])).toEqual([[2, 'omitted'], [3, 'omitted'], [5, 'omitted'],
