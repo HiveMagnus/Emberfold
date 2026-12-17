@@ -280,14 +280,15 @@ export async function fitContext(value: unknown, adapters: Adapters = {}): Promi
   validateToolTransactions(request.messages);
   const protectedIndices = new Set(request.protected_indices);
   if ([...protectedIndices].some(index => index >= request.messages.length)) throw new Error('INVALID_INPUT: invalid protected index');
+  // Shortening only replaces a message's `content`, so a shallow copy keeps the request intact.
   const blocks: Array<{ messages: ChatMessage[]; indices: number[]; transaction: boolean }> = [];
   for (let index = 0; index < request.messages.length; index++) {
     const message = request.messages[index]!;
     if (message.role === 'tool') {
       const block = blocks.at(-1)!;
-      block.messages.push(structuredClone(message));
+      block.messages.push({ ...message });
       block.indices.push(index);
-    } else blocks.push({ messages: [structuredClone(message)], indices: [index], transaction: Boolean(message.tool_calls?.length) });
+    } else blocks.push({ messages: [{ ...message }], indices: [index], transaction: Boolean(message.tool_calls?.length) });
   }
   const changes: PrepareResult['changes'] = [];
   const omitted = new Set<(typeof blocks)[number]>();
