@@ -16,7 +16,8 @@ const chat = (message: Message): ChatMessage => {
   void id;
   return body;
 };
-async function count(messages: ChatMessage[], tools: object[], adapters: Adapters, measuredRequired = false): Promise<{ value: number; method: 'provider' | 'estimate' }> {
+type Count = { value: number; method: 'provider' | 'estimate' };
+async function count(messages: ChatMessage[], tools: object[], adapters: Adapters, measuredRequired = false): Promise<Count> {
   const measured = await adapters.countTokens?.(messages, tools, adapters.signal ?? AbortSignal.timeout(120000));
   if (measured !== null && measured !== undefined) {
     if (!Number.isSafeInteger(measured) || measured < 0) throw new Error('INVALID_TOKEN_COUNT: provider returned an invalid count');
@@ -25,7 +26,6 @@ async function count(messages: ChatMessage[], tools: object[], adapters: Adapter
   if (measuredRequired) throw new Error('TOKENIZER_UNAVAILABLE: measured token count is required');
   return { value: tokenEstimate([messages, tools]), method: 'estimate' };
 }
-type Count = { value: number; method: 'provider' | 'estimate' };
 const memoizedCounters = new WeakSet<TokenCounter>();
 /** Remembers provider counts for identical input within one operation, so the same prompt is never measured twice. */
 function memoize(adapters: Adapters): Adapters {
@@ -61,8 +61,10 @@ function meter(adapters: Adapters, measuredRequired: boolean) {
     }
   };
 }
+/** `end`, moved back one code unit when it would split a surrogate pair in `text`. */
+const boundary = (text: string, end: number): number => end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1)) ? end - 1 : end;
 /** Cuts `text` to at most `end` code units without splitting a surrogate pair. */
-const cut = (text: string, end: number): string => text.slice(0, end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1)) ? end - 1 : end);
+const cut = (text: string, end: number): string => text.slice(0, boundary(text, end));
 function assertSources(request: PrepareRequest): void {
   const all = [...request.history, ...request.current];
   const ids = new Set(all.map(message => message.id));
@@ -185,19 +187,17 @@ async function summarize(request: PrepareRequest, previous: Summary, messages: M
     do {
       signal.throwIfAborted();
       if (++calls > request.policy.max_passes * 64) throw new Error('CONTEXT_BUDGET_EXCEEDED: summarization work limit reached');
-      let end = Math.min(content.length, start + budget * 2);
-      if (end < content.length && /[\uD800-\uDBFF]/.test(content.charAt(end - 1))) end--;
+      let end = boundary(content, Math.min(content.length, start + budget * 2));
       let text = '';
       let withArguments = true;
       for (;;) {
         text = prompt(request, summary, [...pending, excerpt(message, start, end, withArguments)]);
         const candidate = rendered(text);
-      if (!tokens.clearlyOver(() => tokenEstimate([candidate, []]), budget) && (await tokens.measure(candidate, [])).value <= budget) break;
+        if (!tokens.clearlyOver(() => tokenEstimate([candidate, []]), budget) && (await tokens.measure(candidate, [])).value <= budget) break;
         if (pending.length) { await flush(); continue; }
         if (end - start <= 1 && withArguments && start === 0 && message.tool_calls?.length) { withArguments = false; continue; }
         if (end - start <= 1) throw new Error('CONTEXT_BUDGET_EXCEEDED: summary and summarizer instructions exceed input budget');
-        end = start + Math.max(1, Math.floor((end - start) / 2));
-        if (end < content.length && /[\uD800-\uDBFF]/.test(content.charAt(end - 1))) end--;
+        end = boundary(content, start + Math.max(1, Math.floor((end - start) / 2)));
         if (end <= start) throw new Error('CONTEXT_BUDGET_EXCEEDED: source excerpt cannot fit');
       }
       pending.push(excerpt(message, start, end, withArguments));
@@ -280,14 +280,15 @@ export async function fitContext(value: unknown, adapters: Adapters = {}): Promi
   validateToolTransactions(request.messages);
   const protectedIndices = new Set(request.protected_indices);
   if ([...protectedIndices].some(index => index >= request.messages.length)) throw new Error('INVALID_INPUT: invalid protected index');
+  // Shortening only replaces a message's `content`, so a shallow copy keeps the request intact.
   const blocks: Array<{ messages: ChatMessage[]; indices: number[]; transaction: boolean }> = [];
   for (let index = 0; index < request.messages.length; index++) {
     const message = request.messages[index]!;
     if (message.role === 'tool') {
       const block = blocks.at(-1)!;
-      block.messages.push(structuredClone(message));
+      block.messages.push({ ...message });
       block.indices.push(index);
-    } else blocks.push({ messages: [structuredClone(message)], indices: [index], transaction: Boolean(message.tool_calls?.length) });
+    } else blocks.push({ messages: [{ ...message }], indices: [index], transaction: Boolean(message.tool_calls?.length) });
   }
   const changes: PrepareResult['changes'] = [];
   const omitted = new Set<(typeof blocks)[number]>();

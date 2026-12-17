@@ -341,7 +341,7 @@ class EmberfoldEngine(ContextEngine):
                     raise EmberfoldError("POLICY_CHANGED: rebuild explicitly from originals")
                 sources = self._covered_sources(checkpoint, active)
                 self._run("validate", {"checkpoint": checkpoint, "history": sources, "namespace": self.namespace})
-                self._verify_policy(checkpoint, self._policy(self.settings["recent_exchanges"]))
+                self._verify_policy(checkpoint, self._policy())
                 private_json(data_path(self.home) / (digest(self.namespace) + ".head.json"), {
                     "version": 1, "namespace": self.namespace, "checkpoint_id": checkpoint["id"],
                     "generation": checkpoint["generation"], "checkpoint_sha256": checkpoint["checkpoint_sha256"],
@@ -380,7 +380,7 @@ class EmberfoldEngine(ContextEngine):
         except KeyError:
             raise EmberfoldError("SOURCE_UNAVAILABLE: original checkpoint sources are missing") from None
 
-    def _policy(self, recent):
+    def _policy(self):
         return {"profile": self.settings["profile"], "revision": 1, "recent_exchanges": self.settings["recent_exchanges"],
                 "trigger_ratio": self.settings["trigger_ratio"], "summary_max_tokens": self.settings["summary_max_tokens"],
                 "summarizer_input_tokens": self.settings["summarizer_input_tokens"],
@@ -494,7 +494,7 @@ class EmberfoldEngine(ContextEngine):
         for group in exchanges_for(history):
             boundaries.append({"id": group[0]["id"], "message_ids": [message["id"] for message in group],
                                "completed": not any(message["id"] in protected_ids for message in group)})
-        policy = self._policy(self.settings["recent_exchanges"])
+        policy = self._policy()
         self._verify_policy(None if rebuild else checkpoint, policy)
         protections = load_protections(self.home, self.namespace)
         with _request_lock:

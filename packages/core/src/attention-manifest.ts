@@ -33,7 +33,7 @@ export type AttentionReason = z.infer<typeof AttentionReasonSchema>;
 
 const Sha = z.string().regex(/^[a-f0-9]{64}$/);
 const BudgetPoint = z.object({ limitChars: z.number().int().positive(), sizeChars: z.number().int().nonnegative() }).strict();
-export const AttentionSourceSchema = z.object({
+const AttentionSourceSchema = z.object({
   index: z.number().int().nonnegative(),
   role: z.enum(['system', 'user', 'assistant', 'tool']),
   sha256: Sha,
@@ -104,6 +104,7 @@ export function buildAttentionManifest(input: {
 }): AttentionManifest {
   const { original, fitted, trace } = input;
   if (trace.outputSources.length !== fitted.length) throw new Error('ATTENTION_MANIFEST_MISMATCH: output length differs');
+  const fittedDigests = fitted.map(digest);
   const outputOf = new Map<number, number>();
   trace.outputSources.forEach((source, outputIndex) => {
     if (outputOf.has(source)) throw new Error('ATTENTION_MANIFEST_MISMATCH: source emitted twice');
@@ -130,7 +131,7 @@ export function buildAttentionManifest(input: {
     const duplicateOf = firstSeen.get(hash) ?? null;
     if (duplicateOf === null) firstSeen.set(hash, index);
     const outputIndex = outputOf.get(index) ?? null;
-    const outputSha256 = outputIndex === null ? null : digest(fitted[outputIndex]!);
+    const outputSha256 = outputIndex === null ? null : fittedDigests[outputIndex]!;
     const group = groupOf.get(index);
     const removal = group === undefined ? undefined : evicted.get(group);
     const cut = truncated.get(index);
@@ -197,7 +198,7 @@ export function buildAttentionManifest(input: {
     goal: { objectiveIndex: trace.unchanged ? null : objectiveIndex, sourceIds: input.sourceIds, artifactIds: input.artifactIds, priority: 'positional' },
     checkpoint: trace.unchanged ? null : { priorSummaries: trace.priorSummaries, newSummaries: trace.evictions.length, carriedSummaries: carried },
     sources, dropped, possiblyNeglected: sources.filter(row => row.possiblyNeglected).map(row => row.index),
-    output: { count: fitted.length, sha256: fitted.map(digest) },
+    output: { count: fitted.length, sha256: fittedDigests },
     limitations: [ATTENTION_MANIFEST_LIMITATION]
   };
 }

@@ -2,7 +2,6 @@ import argparse
 import copy
 import importlib.util
 import json
-import os
 import sys
 import tempfile
 import types
@@ -341,7 +340,7 @@ class EngineTests(unittest.TestCase):
         tool = {"type": "function", "function": {"name": "synthetic_read", "parameters": {"type": "object"}}}
         self.engine.observe_request(session_id="session-1", request={"body": {"tools": [tool]}}, max_tokens=1024)
         self.engine._callback = capture
-        output = self.engine.compress(messages)
+        self.engine.compress(messages)
         self.assertEqual(captured[-1]["tools"], [tool])
         self.assertEqual(captured[-1]["messages"][0]["content"], messages[0]["content"])
         self.assertTrue(any(engine_module.MARKER in str(message.get("content")) for message in captured[-1]["messages"]))
