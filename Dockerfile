@@ -1,4 +1,4 @@
-ARG RUNTIME_IMAGE=ghcr.io/hivemagnus/hive-node-runtime:26.15.0-1@sha256:c552e2e4c18ebaffe176d2baf6e1fc8165b8e327161f5595949b374f764b10c5
+ARG RUNTIME_IMAGE=ghcr.io/hivemagnus/hive-node-runtime:26.15.1-1@sha256:14e2fc452bcad0b0a343da1286384710b0046c3911e6e09202ff632e410ef2cc
 FROM node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS build
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.base.json ./
