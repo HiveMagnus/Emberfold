@@ -204,15 +204,14 @@ unchanged. Configuration and plugin-version rollback never discard newer message
 
 ## Independent release streams
 
-The library, JSON CLI, and service are at `0.11.1`; the service image is a
+The library, JSON CLI, and service are at `0.11.2`; the service image is a
 linux/amd64 and linux/arm64 index with a build provenance attestation. Its
 runtime stage ships only Node: npm, npx, Corepack, Yarn, and apt are removed,
-so install nothing inside a running container. Hermes plugin `0.2.1` is published independently as
-[`hermes-v0.2.1`](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.1)
-at `57c5f534d42259dc60b3c0eb9f7aee739cd91754`, with an exact core `0.8.1`
-dependency. Use that release's copy-ready full-commit installation instructions,
+so install nothing inside a running container. Hermes plugin `0.2.2` is published independently as
+[`hermes-v0.2.2`](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.2)
+with an exact core `0.8.1` dependency. Use that release's copy-ready full-commit installation instructions,
 metadata, archive, and SHA-256 checksums, then reinstall the pinned lockfile
-(`hermes emberfold setup --install-deps`). Hermes plugins `0.2.0`, `0.1.1`, and `0.1.0` are
+(`hermes emberfold setup --install-deps`). Earlier Hermes plugin releases are
 superseded; their immutable tags and artifacts remain available.
 
 For another plugin release, verify both supported Node lines, Plugin Doctor,
