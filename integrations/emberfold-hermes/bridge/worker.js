@@ -38,10 +38,32 @@ const count = async (messages, tools) => z.number().int().nonnegative().nullable
 /** The summary contract sent with every summarizer prompt, converted on first use (only prepare and rebuild use it). */
 let summarySchema;
 const summaryContract = () => summarySchema ??= z.toJSONSchema(SummarySchema);
+const SummaryReplySchema = z.union([
+    z.object({ text: z.string().max(limit), provider: z.string().min(1), model: z.string().min(1) }).strict(),
+    z.object({ invalid_summary: z.literal(true) }).strict()
+]);
+async function prepare(payload, adapters, receivedSummary) {
+    try {
+        return await prepareContext(payload, adapters);
+    }
+    catch (error) {
+        const rejectedSummary = receivedSummary() && (error instanceof SyntaxError || error instanceof z.ZodError ||
+            error instanceof Error && error.message.startsWith('INVALID_SUMMARY:'));
+        if (!rejectedSummary)
+            throw error;
+        if (!payload.force) {
+            const unchanged = await prepareContext({ ...payload, dry_run: true }, adapters);
+            if (unchanged.fits)
+                return { ...unchanged, limitations: ['Automatic compaction rejected an invalid summary and kept the fitting request intact.'] };
+        }
+        throw new Error('INVALID_SUMMARY');
+    }
+}
 async function main() {
     const request = EnvelopeSchema.parse(await read());
     const signal = AbortSignal.timeout(request.timeout_ms);
     let served = null;
+    let receivedSummary = false;
     const summaryBudget = request.operation === 'prepare' || request.operation === 'rebuild'
         ? PrepareRequestSchema.parse(request.payload).policy.summary_max_tokens : 4000;
     const renderInput = (prompt) => [
@@ -56,10 +78,13 @@ async function main() {
             get model() { return served?.model ?? request.model; }, countTokens: count, renderInput,
             async summarize(input) {
                 input.signal.throwIfAborted();
-                const result = z.object({ text: z.string().max(limit), provider: z.string().min(1), model: z.string().min(1) }).strict().parse(await callback('summarize', {
+                const result = SummaryReplySchema.parse(await callback('summarize', {
                     messages: renderInput(input.prompt), max_tokens: input.output_tokens,
                     schema: summaryContract()
                 }));
+                receivedSummary = true;
+                if ('invalid_summary' in result)
+                    return '';
                 if (served && (served.provider !== result.provider || served.model !== result.model))
                     throw new Error('SUMMARIZER_ROUTE_CHANGED');
                 served = { provider: result.provider, model: result.model };
@@ -69,7 +94,7 @@ async function main() {
     let result;
     switch (request.operation) {
         case 'prepare':
-            result = await prepareContext(PrepareRequestSchema.parse(request.payload), adapters);
+            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary);
             break;
         case 'rebuild':
             result = await rebuildCheckpoint(PrepareRequestSchema.parse(request.payload), adapters);

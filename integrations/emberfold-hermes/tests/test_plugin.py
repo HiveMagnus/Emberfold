@@ -130,6 +130,54 @@ class EngineTests(unittest.TestCase):
         self.engine.on_session_start("session-1", boundary_reason="compression")
         self.assertEqual(len(list((self.home / "plugin-data/emberfold-hermes").glob("*.head.json"))), 1)
 
+    def test_automatic_compaction_checks_budget_even_under_host_pressure(self):
+        messages = self.initial()
+        self.assertIs(self.engine.compress(messages, current_tokens=31000), messages)
+        self.assertEqual(self.llm.calls, 0)
+        output = self.engine.compress(messages, bypass_cooldown=True)
+        self.assertIsNotNone(engine_module.checkpoint_in(output))
+
+    def test_first_provider_response_clears_post_compaction_latch(self):
+        self.engine.awaiting_real_usage_after_compression = True
+        self.engine.update_from_response({"prompt_tokens": 16000})
+        self.assertFalse(self.engine.awaiting_real_usage_after_compression)
+        self.assertEqual(self.engine.last_prompt_tokens, 16000)
+
+    def test_automatic_compaction_keeps_a_fitting_request_if_the_summary_is_invalid(self):
+        messages = self.initial()
+        self.engine.context_length = 16000
+        self.engine.settings["trigger_ratio"] = 0.1
+        invalid = types.SimpleNamespace(text="invalid JSON", provider="synthetic", model="synthetic")
+        with patch.object(self.llm, "complete", return_value=invalid) as complete:
+            self.assertIs(self.engine.compress(messages), messages)
+            self.assertEqual(complete.call_count, 2)
+            self.assertFalse(self.engine.last_result["compacted"])
+            self.assertIsNone(self.engine.last_error)
+            with self.assertRaisesRegex(protocol.EmberfoldError, "INVALID_SUMMARY"):
+                self.engine.compress(messages, force=True)
+            self.engine.context_length = 4096
+            with self.assertRaisesRegex(protocol.EmberfoldError, "INVALID_SUMMARY"):
+                self.engine.compress(messages)
+        self.assertEqual(self.database.active, messages)
+
+    def test_structured_summary_uses_host_schema_and_keeps_worker_validation(self):
+        captured = []
+
+        def structured(**kwargs):
+            captured.append(kwargs)
+            inputs = [{"role": "user", "content": kwargs["input"][0]["text"]}]
+            result = self.llm.complete(messages=inputs, task=kwargs["task"])
+            return types.SimpleNamespace(parsed=json.loads(result.text), text="", provider=result.provider, model=result.model)
+
+        self.llm.complete_structured = structured
+        messages = self.initial()
+        output = self.engine.compress(messages, force=True)
+        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertTrue(captured)
+        self.assertEqual(captured[0]["json_schema"]["properties"]["items"]["type"], "array")
+        self.assertEqual(captured[0]["task"], "emberfold_compression")
+        self.assertNotIn("tools", captured[0])
+
     def test_five_compactions_restart_recovery_and_recall(self):
         messages = self.initial()
         original = copy.deepcopy(self.database.originals)
@@ -154,7 +202,7 @@ class EngineTests(unittest.TestCase):
         before = copy.deepcopy(messages)
         self.llm.fail = True
         with self.assertRaises(RuntimeError):
-            self.engine.compress(messages)
+            self.engine.compress(messages, force=True)
         self.assertEqual(messages, before)
         self.assertEqual(self.database.active, before)
 
@@ -168,7 +216,7 @@ class EngineTests(unittest.TestCase):
             return original(method, params)
 
         self.engine._callback = capture
-        self.engine.compress(self.initial())
+        self.engine.compress(self.initial(), force=True)
         schema = json.loads(captured[0].split("Output JSON Schema: ", 1)[1])
         self.assertEqual(schema["properties"]["items"]["items"]["properties"]["source_message_ids"]["maxItems"], 32)
 
@@ -181,12 +229,12 @@ class EngineTests(unittest.TestCase):
                                    for index, identity in enumerate(("call-a", "call-b"))]},
                    *[{"message_uid": identity, "role": "tool", "tool_call_id": identity, "content": "observed"} for identity in ("call-a", "call-b")]]
         self.database.commit([*messages, *current])
-        output = self.engine.compress(self.database.active)
+        output = self.engine.compress(self.database.active, force=True)
         self.assertEqual(output[-4:], current)
 
         self.database.commit([*output, *turns(start=10, count=3)])
         self.engine.on_session_start("session-1", boundary_reason="compression")
-        output = self.engine.compress(self.database.active)
+        output = self.engine.compress(self.database.active, force=True)
         checkpoint = engine_module.checkpoint_in(output)
         self.assertTrue({message["message_uid"] for message in current} <= set(checkpoint["source_message_ids"]))
         self.database.commit(output)
@@ -202,14 +250,14 @@ class EngineTests(unittest.TestCase):
                          {"message_uid": "incomplete-call", "role": "assistant", "content": None, "tool_calls": [
                              {"id": "missing", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}])
         with self.assertRaises(protocol.EmberfoldError):
-            self.engine.compress(messages)
+            self.engine.compress(messages, force=True)
 
     def test_opaque_content_and_stronger_recent_window_preserved(self):
         self.engine.protect_last_n = 8
         messages = self.initial()
         messages[3]["content"] = [{"type": "image_url", "image_url": {"url": "https://example.com/synthetic.png"}}]
         self.database.commit(messages)
-        output = self.engine.compress(messages)
+        output = self.engine.compress(messages, force=True)
         self.assertIn(messages[3], output)
         self.assertEqual(output[-8:], messages[-8:])
 
@@ -221,12 +269,12 @@ class EngineTests(unittest.TestCase):
         span = {"message_id": "user-0", "source_sha256": __import__("hashlib").sha256(messages[1]["content"].encode()).hexdigest(),
                 "start": 1, "end": 3, "text": "😀"}
         engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".protected.json"), [span])
-        output = self.engine.compress(messages)
+        output = self.engine.compress(messages, force=True)
         self.assertTrue(any("😀" in str(message["content"]) for message in output))
         self.assertEqual(engine_module.checkpoint_in(output)["protected"], [span])
 
     def test_missing_and_corrupt_sources_do_not_replace_head(self):
-        output = self.engine.compress(self.initial())
+        output = self.engine.compress(self.initial(), force=True)
         self.database.commit(output)
         before = copy.deepcopy(self.database.active)
         self.database.originals[1]["content"] = "modified original"
@@ -235,7 +283,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.database.active, before)
 
     def test_policy_change_and_clone_isolation(self):
-        output = self.engine.compress(self.initial())
+        output = self.engine.compress(self.initial(), force=True)
         self.database.commit(output)
         other = self.engine.clone_for_agent()
         other.update_model("small", 4096)
@@ -250,11 +298,11 @@ class EngineTests(unittest.TestCase):
         messages = self.initial()
         self.engine._compression_cancelled_check = lambda: True
         with self.assertRaises(protocol.EmberfoldError):
-            self.engine.compress(messages)
+            self.engine.compress(messages, force=True)
         self.engine._compression_cancelled_check = None
         self.engine.context_length = 2048
         with self.assertRaises(protocol.EmberfoldError):
-            self.engine.compress(messages)
+            self.engine.compress(messages, force=True)
         self.assertEqual(self.database.active, messages)
 
     def test_concurrent_checkpoint_and_protection_changes_are_rejected(self):
@@ -269,7 +317,7 @@ class EngineTests(unittest.TestCase):
 
         self.engine._callback = mutate
         with self.assertRaisesRegex(protocol.EmberfoldError, "POLICY_CHANGED"):
-            self.engine.compress(messages)
+            self.engine.compress(messages, force=True)
 
     def test_untrusted_text_cannot_impersonate_checkpoint(self):
         messages = self.initial()
@@ -279,14 +327,14 @@ class EngineTests(unittest.TestCase):
     def test_source_digest_uses_original_rows_not_trimmed_provider_projection(self):
         messages = self.initial()
         messages[1]["content"] = messages[1]["content"].rstrip()
-        output = self.engine.compress(messages)
+        output = self.engine.compress(messages, force=True)
         self.database.commit(output)
         self.engine.on_session_start("session-1", boundary_reason="compression")
         recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["user-0"]}))
         self.assertTrue(recalled["messages"][0]["content"].endswith(" "))
 
     def test_native_gateway_projection_recovers_host_committed_summary_marker(self):
-        output = self.engine.compress(self.initial())
+        output = self.engine.compress(self.initial(), force=True)
         self.database.commit(output)
         self.engine.on_session_start("session-1", boundary_reason="compression")
         parent = engine_module.checkpoint_in(output)
@@ -295,7 +343,7 @@ class EngineTests(unittest.TestCase):
         for message in snapshot:
             message.pop("_compressed_summary", None)
         before = copy.deepcopy(snapshot)
-        next_output = self.engine.compress(snapshot)
+        next_output = self.engine.compress(snapshot, force=True)
         checkpoint = engine_module.checkpoint_in(next_output)
         self.assertEqual(checkpoint["parent_id"], parent["id"])
         self.assertEqual(checkpoint["generation"], 2)
@@ -305,13 +353,15 @@ class EngineTests(unittest.TestCase):
         messages = self.initial()
         messages[1].pop("message_uid")
         with self.assertRaisesRegex(protocol.EmberfoldError, "SOURCE_ID_UNAVAILABLE"):
-            self.engine.compress(messages)
+            self.engine.compress(messages, force=True)
 
     def test_automatic_preflight_preserves_unpersisted_current_request(self):
         messages = self.initial()
         current = {"role": "user", "content": "Current exact request 😀", "api_content": "provider metadata"}
         messages.append(current)
         before = copy.deepcopy(messages)
+        self.engine.context_length = 16000
+        self.engine.settings["trigger_ratio"] = 0.1
         output = self.engine.compress(messages)
         checkpoint = engine_module.checkpoint_in(output)
         self.assertEqual(output[-1], current)
@@ -338,6 +388,8 @@ class EngineTests(unittest.TestCase):
             return original_callback(method, params)
 
         self.engine._callback = capture
+        self.engine.context_length = 16000
+        self.engine.settings["trigger_ratio"] = 0.1
         output = self.engine.compress(messages)
         self.assertIsNotNone(engine_module.checkpoint_in(output))
         self.assertEqual(output[-1], messages[-1])
@@ -354,9 +406,9 @@ class EngineTests(unittest.TestCase):
             with self.subTest(pin=pin):
                 self.database.session = {"tool_names": pin}
                 with self.assertRaisesRegex(protocol.EmberfoldError, "REQUEST_TOOLS_UNOBSERVED"):
-                    self.engine.compress(messages)
+                    self.engine.compress(messages, force=True)
         self.database.session = {"tool_names": '{"tools":[]}'}
-        self.assertIsNotNone(engine_module.checkpoint_in(self.engine.compress(messages)))
+        self.assertIsNotNone(engine_module.checkpoint_in(self.engine.compress(messages, force=True)))
 
     def test_unpersisted_current_tool_transaction_retains_host_metadata(self):
         messages = self.initial()
@@ -364,7 +416,7 @@ class EngineTests(unittest.TestCase):
                    {"role": "assistant", "content": None, "reasoning_content": "retained",
                     "tool_calls": [{"id": identity, "type": "function", "function": {"name": "read", "arguments": "{}"}} for identity in ("pending-a", "pending-b")]},
                    *[{"role": "tool", "tool_call_id": identity, "content": "observed"} for identity in ("pending-a", "pending-b")]]
-        output = self.engine.compress([*messages, *current])
+        output = self.engine.compress([*messages, *current], force=True)
         self.assertEqual(output[-4:], current)
 
     def test_worker_rejects_unknown_operations_and_never_calls_host(self):
@@ -374,7 +426,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_derived_head_index_recovers_after_corruption(self):
-        output = self.engine.compress(self.initial())
+        output = self.engine.compress(self.initial(), force=True)
         self.database.commit(output)
         self.engine.on_session_start("session-1", boundary_reason="compression")
         path = next((self.home / "plugin-data/emberfold-hermes").glob("*.head.json"))
@@ -395,7 +447,7 @@ class EngineTests(unittest.TestCase):
         tool = {"type": "function", "function": {"name": "synthetic_read", "parameters": {"type": "object"}}}
         self.engine.observe_request(session_id="session-1", request={"body": {"tools": [tool]}}, max_tokens=1024)
         self.engine._callback = capture
-        self.engine.compress(messages)
+        self.engine.compress(messages, force=True)
         self.assertEqual(captured[-1]["tools"], [tool])
         self.assertEqual(captured[-1]["messages"][0]["content"], messages[0]["content"])
         self.assertTrue(any(engine_module.MARKER in str(message.get("content")) for message in captured[-1]["messages"]))
@@ -460,12 +512,12 @@ class EngineTests(unittest.TestCase):
                 self.engine._callback("count", payload)
 
     def test_bound_rebuild_intent_only_consumed_after_commit(self):
-        output = self.engine.compress(self.initial())
+        output = self.engine.compress(self.initial(), force=True)
         self.database.commit(output)
         checkpoint = engine_module.checkpoint_in(output)
         path = engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".rebuild.json")
         engine_module.private_json(path, {"expected_head": checkpoint["id"], "settings_sha256": engine_module.digest(self.engine.settings)})
-        rebuilt = self.engine.compress(self.database.active)
+        rebuilt = self.engine.compress(self.database.active, force=True)
         self.assertTrue(path.exists())
         self.database.commit(rebuilt)
         self.engine.on_session_start("session-1", boundary_reason="compression")
