@@ -145,9 +145,13 @@ function trimToolExcerpt(text: string, limit: number): string {
 function summaryPrompt(prompt: string): string {
   const { rejected_candidate, validation_error, excerpts, ...batch } = PromptBatchSchema.parse(JSON.parse(prompt) as unknown);
   void rejected_candidate;
+  // Keep a useful preview for ordinary tool calls while bounding the total
+  // preview text in exchanges that contain dozens of long results.
+  const longResults = excerpts.filter(excerpt => excerpt.role === 'tool' && excerpt.text.length > 128).length;
+  const toolPreview = Math.min(384, Math.max(128, Math.floor(8192 / Math.max(1, longResults))));
   const evidence = excerpts.map(excerpt => ({
     ...excerpt,
-    text: excerpt.role === 'tool' ? trimToolExcerpt(excerpt.text, 384) : excerpt.text,
+    text: excerpt.role === 'tool' ? trimToolExcerpt(excerpt.text, toolPreview) : excerpt.text,
     ...(excerpt.tool_calls ? { tool_calls: excerpt.tool_calls.map(call =>
       call.arguments === undefined ? call : { ...call, arguments: trimToolExcerpt(call.arguments, 96) }) } : {})
   }));

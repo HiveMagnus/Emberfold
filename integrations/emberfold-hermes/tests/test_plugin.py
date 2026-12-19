@@ -356,14 +356,19 @@ class EngineTests(unittest.TestCase):
 
     def test_long_tool_payloads_are_bounded_in_summary_prompts_and_exact_on_recall(self):
         rows = turns(count=8)
-        call = {"id": "large-tool-call", "call_id": "large-tool-call", "response_item_id": "fc_large",
-                "_codex_output_index": 0, "type": "function",
-                "function": {"name": "read_file", "arguments": '{"path":"' + "x" * 510 + '"}'}}
+        output_calls = []
         tool_text = "Output header. " + "historical output " * 1200 + "Final result."
-        rows[1:1] = [
-            {"role": "assistant", "message_uid": "large-assistant", "content": None, "tool_calls": [call]},
-            {"role": "tool", "message_uid": "large-tool", "content": tool_text, "tool_call_id": call["id"]},
-        ]
+        for index in range(30):
+            call_id = f"large-tool-call-{index}"
+            call = {"id": call_id, "call_id": call_id, "response_item_id": f"fc_large_{index}",
+                    "_codex_output_index": index, "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"' + "x" * 510 + '"}'}}
+            output_calls.extend([
+                {"role": "assistant", "message_uid": f"large-assistant-{index}", "content": None, "tool_calls": [call]},
+                {"role": "tool", "message_uid": f"large-tool-{index}", "content": tool_text, "tool_call_id": call_id},
+            ])
+        rows[1:1] = output_calls
+        first_call = output_calls[0]["tool_calls"][0]
         self.database.commit(rows)
         seen = []
         original = self.llm.complete
@@ -374,17 +379,18 @@ class EngineTests(unittest.TestCase):
 
         with patch.object(self.llm, "complete", side_effect=complete):
             output = self.engine.compress(rows, force=True)
-        payload = next(part for part in seen if part.get("tool_call_id") == call["id"])
-        self.assertTrue(payload["text"].startswith("Output header."))
-        self.assertTrue(payload["text"].endswith("Final result."))
-        self.assertLess(len(payload["text"]), 450)
+        payloads = [part for part in seen if part.get("tool_call_id", "").startswith("large-tool-call-")]
+        self.assertEqual(len(payloads), 30)
+        self.assertTrue(all(part["text"].startswith("Output header.") for part in payloads))
+        self.assertTrue(all(part["text"].endswith("Final result.") for part in payloads))
+        self.assertTrue(all(len(part["text"]) < 330 for part in payloads))
         call_excerpt = next(part["tool_calls"][0] for part in seen if part.get("tool_calls"))
-        self.assertEqual(call_excerpt["id"], call["id"])
+        self.assertEqual(call_excerpt["id"], first_call["id"])
         self.assertLess(len(call_excerpt["arguments"]), 160)
         self.database.commit(output)
         self.engine.on_session_start("session-1", boundary_reason="compression")
-        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["large-assistant", "large-tool"]}))
-        self.assertEqual(recalled["messages"][0]["tool_calls"], [call])
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["large-assistant-0", "large-tool-0"]}))
+        self.assertEqual(recalled["messages"][0]["tool_calls"], [first_call])
         self.assertEqual(recalled["messages"][1]["content"], tool_text)
 
     def test_first_provider_response_clears_post_compaction_latch(self):
