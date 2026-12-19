@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## Hermes Plugin 0.2.3 - 2026-12-19
+
+- Recover cold manual compaction from Hermes's session binding and committed transcript.
+- Share one deadline across preparation, model and tokenizer calls, and checkpoint validation.
+- Bound automatic and manual compaction on long requests. Preserve later exchanges verbatim and recover when Hermes's hard-window guard would block a turn.
+- Retry invalid summaries against the original evidence and report the latest attempt without recording conversation text.
+- Keep the exact Emberfold 0.8.1 dependency and the existing checkpoint format.
+
 ## [0.11.2] - 2026-12-19
 
 - Reduce repeated serialization during deterministic context fitting and reuse source indexes during checkpoint validation.

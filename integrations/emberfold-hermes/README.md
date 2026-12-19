@@ -11,7 +11,7 @@ Use a configured Hermes installation with the context-engine and plugin LLM
 interfaces. The first verified runtime is Hermes `cabaf053b5b42885a9b11827925473748e54b090`.
 Install Node `^24.22.3` or `^26.13.1`. No root privileges or Docker are required.
 Replace `RELEASE_COMMIT` with the full commit in the installation command published
-with [plugin 0.2.2](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.2).
+with [plugin 0.2.3](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.3).
 
 ```bash
 hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref RELEASE_COMMIT --enable
@@ -19,7 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This pins [plugin 0.2.2](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.2),
+This pins [plugin 0.2.3](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.3),
 which uses Emberfold core 0.8.1. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate

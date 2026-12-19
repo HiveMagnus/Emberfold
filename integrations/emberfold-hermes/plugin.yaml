@@ -1,5 +1,5 @@
 name: emberfold-hermes
-version: "0.2.2"
+version: "0.2.3"
 description: Local, source-addressable context continuity with protected passages and recoverable checkpoints
 author: ChefTaco
 license: Apache-2.0
