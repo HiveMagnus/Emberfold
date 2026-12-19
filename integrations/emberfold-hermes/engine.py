@@ -645,7 +645,14 @@ class EmberfoldEngine(ContextEngine):
                     self.namespace = self._namespace(checkpoint_in(active))
                 intent_path = data_path(self.home) / (digest(self.namespace) + ".rebuild.json") if self.namespace else None
                 intent = json.loads(intent_path.read_text()) if intent_path and intent_path.exists() else None
-                request, live, tools, pending = self._prepare(messages, force or bypass_cooldown, rebuild=bool(intent), active=active)
+                # Hermes can refuse the turn on its own hard window check even
+                # when our measured request fits. A normal trigger overestimate
+                # still gets the measured no-op; a hard refusal needs progress.
+                host_overflow = type(current_tokens) is int and self.context_length > 0 and current_tokens > self.context_length
+                if host_overflow:
+                    self._token_limitations.add("Hermes's hard context guard required an additional compaction pass.")
+                request, live, tools, pending = self._prepare(
+                    messages, force or bypass_cooldown or host_overflow, rebuild=bool(intent), active=active)
                 before_head = request["checkpoint"] and request["checkpoint"]["id"]
                 if intent and (intent.get("expected_head") != before_head or intent.get("settings_sha256") != digest(self.settings)):
                     raise EmberfoldError("REBUILD_STALE: inspect the current head and queue a new rebuild")

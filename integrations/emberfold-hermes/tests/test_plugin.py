@@ -213,6 +213,15 @@ class EngineTests(unittest.TestCase):
         output = self.engine.compress(messages, bypass_cooldown=True)
         self.assertIsNotNone(engine_module.checkpoint_in(output))
 
+    def test_host_hard_window_guard_requests_compaction_even_if_measurement_fits(self):
+        messages = self.initial()
+        window = self.engine.context_length
+        self.assertIs(self.engine.compress(messages, current_tokens=window), messages)
+        self.assertEqual(self.llm.calls, 0)
+        output = self.engine.compress(messages, current_tokens=window + 1)
+        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIn("Hermes's hard context guard", " ".join(self.engine.last_result["limitations"]))
+
     def test_long_automatic_and_manual_compaction_leave_later_exchanges_verbatim(self):
         messages = turns(count=65)
         self.database.commit(messages)

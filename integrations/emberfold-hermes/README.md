@@ -80,6 +80,9 @@ complete exchanges to restore headroom. Manual compaction of a long, fitting
 request summarizes a bounded portion of the older history. Later exchanges
 remain verbatim in either case. If that work leaves the request over the hard
 limit, Emberfold can retry with more history within the same deadline.
+When Hermes's own estimate exceeds its hard window, Emberfold attempts to
+reduce the request even if its rendered measurement fits. This allows the
+request to pass Hermes's preflight guard on a subsequent check.
 
 The `emberfold_compression` auxiliary task inherits Hermes's `compression` model.
 Change it through Hermes's auxiliary-model configuration; no credential copying
