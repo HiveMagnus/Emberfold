@@ -47,6 +47,30 @@ release tag's commit. For a new engine release, verify the
 candidate before changing Ardent's exact dependency. Do not republish `0.1.0` or
 move an existing tag to incorporate tooling changes.
 
+## Core release consumer rollout
+
+Every Emberfold core release needs an adoption update for Ardent and the
+Hermes plugin.
+
+1. Test the release candidate against the deployed Ardent and Hermes
+   revisions. Run the Ardent compatibility gate and the Hermes build, tests
+   and package checks on both supported Node lines. Verify that the candidate
+   reopens a checkpoint written by the previous runtime and that the rollback
+   reader can reopen a checkpoint written by the candidate.
+2. Update both consumers to the exact published core version and refresh their
+   dependency locks. Verify the registry integrity and repeat the consumer
+   tests against the published tarball. Use the Ardent release train for
+   managed profiles and the independent `hermes-v*` release path for Hermes.
+3. Verify the deployed inventory and roll out through the supported host
+   lifecycle. Confirm the running runtime and loaded core version on every
+   profile. Exercise compaction and resume with synthetic history, check
+   attribution to the original source, and verify exact recall and parallel
+   tool-call IDs where the host retains them. For llama.cpp profiles, also
+   verify the fitted request against the configured provider's budget.
+4. Record per-profile results and deployment or recovery receipts privately.
+   Keep the rollout open until each profile has passed or its specific
+   blocking condition has been recorded.
+
 ## Deployment and ownership
 
 A successful library compatibility check does not prove a fleet rollout. Inventory

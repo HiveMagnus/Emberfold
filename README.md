@@ -72,7 +72,7 @@ The service and CLI accept `http`, opt-in `emberpath` (an Emberpath gateway; see
 The [standard Hermes plugin](integrations/emberfold-hermes/README.md) runs
 Emberfold locally and reuses Hermes's compression model and credentials. Use the full
 commit in the installation command published with
-[Hermes Plugin 0.2.3](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.3)
+[Hermes Plugin 0.2.4](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.4)
 in place of `RELEASE_COMMIT`:
 
 ```bash
@@ -88,7 +88,7 @@ verifying a real session. Installation alone is not activation.
 
 No Emberfold account, remote service, or Hermes fork is required. Existing memory
 providers remain independent. The plugin is versioned separately from the core:
-plugin `0.2.3` pins `@hivemagnus/emberfold@0.8.1`. Follow the plugin's
+plugin `0.2.4` pins `@hivemagnus/emberfold@0.11.2`. Follow the plugin's
 [onboarding and rollback guide](integrations/emberfold-hermes/README.md) and
 [scoped adoption checklist](integrations/emberfold-hermes/DEPLOYMENT.md).
 

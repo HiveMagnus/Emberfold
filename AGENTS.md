@@ -52,3 +52,9 @@ the three packages, then the `ghcr.io/hivemagnus/emberfold` service image. Herme
 releases use `hermes-v*` tags and never republish the core packages. Hive's signed suite
 manifest pins the image digest, and Ardent pins the core version exactly; see
 `docs/MAGNUS.md` before changing either.
+
+Every new core release includes a consumer rollout. Update the exact Emberfold
+pins in Ardent and in the Hermes plugin. Verify both consumers against the
+published package and prior checkpoints before deployment, then verify
+compaction and resume on every deployed Ardent and Hermes profile in scope.
+Follow [the consumer rollout checklist](docs/MAGNUS.md#core-release-consumer-rollout).
