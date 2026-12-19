@@ -11,6 +11,7 @@
 
 - Accept Hermes tool calls with provider replay metadata during compaction while preserving the original messages for replay and recall.
 - Use Hermes’s saved system prompt and tool definitions for preflight compaction when resuming a conversation before its first provider request.
+- Check the compaction threshold against the rendered request before automatically summarizing. Use structured summaries when Hermes supports them, and keep a fitting request intact if automatic summarization fails validation.
 - Keep the exact Emberfold 0.8.1 dependency and the existing checkpoint format.
 
 ## [0.11.1] - 2026-12-16

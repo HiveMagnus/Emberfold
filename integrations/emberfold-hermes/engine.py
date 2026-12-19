@@ -281,17 +281,16 @@ class EmberfoldEngine(ContextEngine):
         available = self.context_length - self.settings["output_reserve_tokens"] - self.settings["safety_tokens"]
         self.threshold_tokens = max(1, int(available * self.threshold_percent))
         self.last_prompt_tokens = self.last_completion_tokens = self.last_total_tokens = 0
+        self.awaiting_real_usage_after_compression = False
 
     def update_from_response(self, usage):
         self.last_prompt_tokens = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
         self.last_completion_tokens = int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0)
         self.last_total_tokens = int(usage.get("total_tokens", self.last_prompt_tokens + self.last_completion_tokens) or 0)
+        self.awaiting_real_usage_after_compression = False
 
     def should_compress(self, prompt_tokens=None):
         return (prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens) >= self.threshold_tokens
-
-    def should_compress_preflight(self, messages):
-        return len(canonical([standard(message) for message in messages]).encode("utf-8")) // 3 + 64 >= self.threshold_tokens
 
     def observe_request(self, session_id="", request=None, max_tokens=None, **kwargs):
         if self.config.get("context", {}).get("engine") != "emberfold":
@@ -375,6 +374,7 @@ class EmberfoldEngine(ContextEngine):
 
     def on_session_reset(self):
         super().on_session_reset()
+        self.awaiting_real_usage_after_compression = False
         self.session_id = self.namespace = self.conversation_id = None
         self.last_result = self.last_error = None
 
@@ -428,15 +428,26 @@ class EmberfoldEngine(ContextEngine):
                 return None
         if not self.llm:
             raise EmberfoldError("SUMMARIZER_UNAVAILABLE: enable the plugin in Hermes")
+        options = {"task": TASK, "max_tokens": params["max_tokens"],
+                   "timeout": min(remaining, auxiliary_route(self.config)["timeout"]),
+                   "purpose": "emberfold.historical-compaction"}
         try:
-            result = self.llm.complete(
-                messages=params["messages"], task=TASK, max_tokens=params["max_tokens"],
-                timeout=min(remaining, auxiliary_route(self.config)["timeout"]),
-                purpose="emberfold.historical-compaction",
-            )
+            complete_structured = getattr(self.llm, "complete_structured", None)
+            if callable(complete_structured):
+                system, user = params["messages"]
+                result = complete_structured(instructions=system["content"], input=[{"type": "text", "text": user["content"]}],
+                                             json_schema=params["schema"], **options)
+            else:
+                result = self.llm.complete(messages=params["messages"], **options)
+        except ValueError as error:
+            if not str(error).startswith("Plugin LLM structured output did not match schema:"):
+                raise EmberfoldError("PROVIDER_FAILED: host-owned summarization did not complete") from None
+            # Let the worker reject the candidate and apply its bounded retry.
+            return {"invalid_summary": True}
         except Exception:
             raise EmberfoldError("PROVIDER_FAILED: host-owned summarization did not complete") from None
-        text = result.text.strip()
+        parsed = getattr(result, "parsed", None)
+        text = canonical(parsed) if parsed is not None else result.text.strip()
         if text.startswith("```json\n") and text.endswith("\n```"):
             text = text[8:-4].strip()
         if hasattr(self, "_summary_usage"):
@@ -534,7 +545,7 @@ class EmberfoldEngine(ContextEngine):
                               "safety_tokens": self.settings["safety_tokens"]}, "force": force}
         return request, live, tools, pending
 
-    def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context="", **kwargs):
+    def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context="", bypass_cooldown=False, **kwargs):
         with self._lock:
             try:
                 self._summary_usage = {"calls": 0}
@@ -542,7 +553,7 @@ class EmberfoldEngine(ContextEngine):
                 started = time.monotonic()
                 intent_path = data_path(self.home) / (digest(self.namespace) + ".rebuild.json") if self.namespace else None
                 intent = json.loads(intent_path.read_text()) if intent_path and intent_path.exists() else None
-                request, live, tools, pending = self._prepare(messages, True, rebuild=bool(intent))
+                request, live, tools, pending = self._prepare(messages, force or bypass_cooldown, rebuild=bool(intent))
                 before_head = request["checkpoint"] and request["checkpoint"]["id"]
                 if intent and (intent.get("expected_head") != before_head or intent.get("settings_sha256") != digest(self.settings)):
                     raise EmberfoldError("REBUILD_STALE: inspect the current head and queue a new rebuild")
@@ -550,6 +561,10 @@ class EmberfoldEngine(ContextEngine):
                 result = self._run("rebuild" if intent else "prepare", request)
                 candidate = result["candidate_checkpoint"]
                 if not candidate:
+                    self.last_result = {"compacted": False, "tokens": result["tokens"]["input_tokens"],
+                                        "token_method": result["tokens"]["method"],
+                                        "limitations": sorted(self._token_limitations | set(result["limitations"]))}
+                    self.last_error = None
                     return messages
                 if set(candidate["source_message_ids"]) & set(pending):
                     raise EmberfoldError("CURRENT_REQUEST_SUMMARIZED: pending messages cannot become historical sources")
