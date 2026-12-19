@@ -84,6 +84,12 @@ When Hermes's own estimate exceeds its hard window, Emberfold attempts to
 reduce the request even if its rendered measurement fits. This allows the
 request to pass Hermes's preflight guard on a subsequent check.
 
+When a valid model summary exceeds its budget, Emberfold keeps complete items
+and their relationship targets together. A manual compaction can keep
+supported items from a batch that also contains unsupported citations or
+relationships. The checkpoint still resolves back to retained original
+messages, including passages omitted from the visible summary.
+
 The `emberfold_compression` auxiliary task inherits Hermes's `compression` model.
 Change it through Hermes's auxiliary-model configuration; no credential copying
 is necessary. Summarization is a bounded host-owned call without tools. There is
