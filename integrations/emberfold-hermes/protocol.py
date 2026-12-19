@@ -36,6 +36,7 @@ def node_path():
 
 
 def worker(operation, payload, callback, *, provider="hermes", model="configured", timeout=240, cancelled=None, focus=""):
+    deadline = time.monotonic() + timeout
     child = subprocess.Popen(
         [node_path(), str(ROOT / "bridge/worker.js")], cwd=ROOT,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -43,7 +44,6 @@ def worker(operation, payload, callback, *, provider="hermes", model="configured
     )
     selector = selectors.DefaultSelector()
     selector.register(child.stdout, selectors.EVENT_READ)
-    started = time.monotonic()
     pending = b""
     received = 0
 
@@ -58,10 +58,10 @@ def worker(operation, payload, callback, *, provider="hermes", model="configured
         send({"version": 1, "operation": operation, "payload": payload,
               "provider": provider, "model": model, "timeout_ms": int(timeout * 1000), "focus": focus})
         expected_id = 1
-        while time.monotonic() - started < timeout:
+        while (remaining := deadline - time.monotonic()) > 0:
             if cancelled and cancelled():
                 raise EmberfoldError("COMPACTION_CANCELLED")
-            if not selector.select(0.1):
+            if not selector.select(min(0.1, remaining)):
                 continue
             chunk = os.read(child.stdout.fileno(), 65536)
             if not chunk:
@@ -72,8 +72,10 @@ def worker(operation, payload, callback, *, provider="hermes", model="configured
                 raise EmberfoldError("PROTOCOL_LIMIT")
             while b"\n" in pending:
                 line, pending = pending.split(b"\n", 1)
+                if time.monotonic() >= deadline:
+                    raise EmberfoldError("COMPACTION_TIMEOUT")
                 message = json.loads(line)
-                if message.get("version") != 1:
+                if not isinstance(message, dict) or message.get("version") != 1:
                     raise EmberfoldError("PROTOCOL_VERSION")
                 if "error" in message:
                     raise EmberfoldError(message["error"])
@@ -84,8 +86,10 @@ def worker(operation, payload, callback, *, provider="hermes", model="configured
                 if message.get("id") != expected_id or expected_id > 4096 or message["method"] not in {"count", "summarize"}:
                     raise EmberfoldError("PROTOCOL_CALLBACK")
                 result = callback(message["method"], message["params"])
-                if time.monotonic() - started >= timeout or cancelled and cancelled():
+                if cancelled and cancelled():
                     raise EmberfoldError("COMPACTION_CANCELLED")
+                if time.monotonic() >= deadline:
+                    raise EmberfoldError("COMPACTION_TIMEOUT")
                 send({"version": 1, "id": expected_id, "result": result})
                 expected_id += 1
         raise EmberfoldError("COMPACTION_TIMEOUT")

@@ -34,7 +34,7 @@ const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['pre
     payload: z.unknown(), provider: z.string().default('hermes'), model: z.string().default('configured'),
     focus: z.string().max(2000).default(''),
     timeout_ms: z.number().int().min(100).max(600000).default(240000) }).strict();
-const count = async (messages, tools) => z.number().int().nonnegative().nullable().parse(await callback('count', { messages, tools }));
+const count = async (scope, messages, tools) => z.number().int().nonnegative().nullable().parse(await callback('count', { scope, messages, tools }));
 /** The summary contract sent with every summarizer prompt, converted on first use (only prepare and rebuild use it). */
 let summarySchema;
 const summaryContract = () => summarySchema ??= z.toJSONSchema(SummarySchema);
@@ -73,9 +73,10 @@ async function main() {
                 '\nOutput JSON Schema: ' + JSON.stringify(summaryContract()) },
         { role: 'user', content: prompt }
     ];
-    const adapters = { signal, countTokens: count, summarizer: {
+    const adapters = { signal, countTokens: (messages, tools) => count('request', messages, tools), summarizer: {
             get id() { return served?.provider ?? request.provider; },
-            get model() { return served?.model ?? request.model; }, countTokens: count, renderInput,
+            get model() { return served?.model ?? request.model; },
+            countTokens: (messages, tools) => count('summary', messages, tools), renderInput,
             async summarize(input) {
                 input.signal.throwIfAborted();
                 const result = SummaryReplySchema.parse(await callback('summarize', {
@@ -106,7 +107,7 @@ async function main() {
         }
         case 'count': {
             const payload = z.object({ messages: z.array(z.record(z.string(), z.unknown())), tools: z.array(z.record(z.string(), z.unknown())) }).strict().parse(request.payload);
-            const measured = z.number().int().nonnegative().nullable().parse(await callback('count', payload));
+            const measured = z.number().int().nonnegative().nullable().parse(await callback('count', { scope: 'request', ...payload }));
             result = { tokens: measured ?? Math.ceil(Buffer.byteLength(canonical(payload)) / 3) + 64,
                 method: measured === null ? 'estimate' : 'provider' };
             break;
@@ -119,7 +120,8 @@ async function main() {
     send({ version: 1, result });
 }
 void main().catch((error) => {
-    const code = error instanceof Error ? /^[A-Z_]+(?=:|$)/.exec(error.message)?.[0] ?? 'INVALID_INPUT' : 'INVALID_INPUT';
+    const code = error instanceof Error && error.name === 'TimeoutError' ? 'COMPACTION_TIMEOUT' :
+        error instanceof Error ? /^[A-Z_]+(?=:|$)/.exec(error.message)?.[0] ?? 'INVALID_INPUT' : 'INVALID_INPUT';
     send({ version: 1, error: code });
     process.exitCode = 1;
 }).finally(() => { input.close(); process.stdin.destroy(); });

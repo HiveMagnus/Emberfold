@@ -7,10 +7,11 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from .engine import (EmberfoldEngine, PLUGIN, TASK, auxiliary_route, canonical, checkpoint_in,
-                     data_path, digest, home_path, load_protections, measured_tokens, namespace_for, normalize, private_json,
+                     data_path, digest, home_path, load_protections, measured_tokens, normalize, private_json,
                      process_start, read_config, settings_from)
 from .protocol import EmberfoldError, ROOT, node_path
 
@@ -102,8 +103,16 @@ def status(ctx):
     active = bool(proof and proof.get("process_start") and
                   proof["process_start"] == process_start(proof.get("pid")) and proof.get("engine") == "emberfold" and
                   time.time() - proof.get("observed_at", 0) < 3600)
+    attempt = None
+    try:
+        record = json.loads((proof_path.parent / "last-compaction.json").read_text())
+        if isinstance(record, dict) and record.get("version") == 1:
+            attempt = record
+    except (ValueError, OSError):
+        pass
     result.update({"active": active, "healthy": result["configured"] and active and not result["errors"] and not proof.get("last_error"),
-                   "runtime": proof, "activation_note": "Requires a real session in the current running Hermes process"})
+                   "runtime": proof, "last_compaction": attempt,
+                   "activation_note": "Requires a real session in the current running Hermes process"})
     return result
 
 
@@ -241,21 +250,28 @@ def rollback(args):
 
 
 def session_command(args, ctx):
-    from hermes_state import SessionDB
-    database = SessionDB(read_only=True)
-    try:
+    with ExitStack() as stack:
+        try:
+            from persistence_assembly import open_persistence_reader
+        except ModuleNotFoundError as error:
+            if error.name != "persistence_assembly":
+                raise
+            from hermes_state import SessionDB
+            database = stack.enter_context(closing(SessionDB(read_only=True)))
+            persistence = None
+        else:
+            database = None
+            persistence = stack.enter_context(open_persistence_reader(home_path()))
         engine = EmberfoldEngine(ctx.llm)
-        engine.bind_session_state(database, args.session)
+        engine.bind_session_state(database, args.session, persistence=persistence)
         active = engine._originals(False)
         checkpoint = checkpoint_in(active)
-        engine.namespace = namespace_for(database, args.session, engine.home)
+        engine.namespace = engine._namespace(checkpoint)
         if not checkpoint and args.emberfold_command == "inspect":
             return {"checkpoint": None, "sources": [{"id": message.get("message_uid"), "role": message["role"]}
                     for message in active if message.get("message_uid")]}
         if not checkpoint and args.emberfold_command != "protect":
             raise EmberfoldError("CHECKPOINT_UNAVAILABLE")
-        if checkpoint and checkpoint["namespace"] != engine.namespace:
-            raise EmberfoldError("CHECKPOINT_SCOPE_MISMATCH")
         if checkpoint:
             sources = engine._covered_sources(checkpoint, active)
             engine._run("validate", {"checkpoint": checkpoint, "history": sources, "namespace": engine.namespace})
@@ -275,7 +291,9 @@ def session_command(args, ctx):
                 "version": 1, "expected_head": checkpoint["id"], "settings_sha256": digest(engine.settings)})
             return {"queued": True, "published": False, "next": "Run /compress in this session; Hermes owns the commit"}
         if args.emberfold_command == "protect":
-            if database.get_compression_lock_holder(args.session):
+            holder = (persistence.coordination.get_compression_lock_holder(session_id=args.session)
+                      if persistence is not None else database.get_compression_lock_holder(args.session))
+            if holder:
                 raise EmberfoldError("COMPACTION_IN_PROGRESS: retry after the host commit")
             source = next((message for message in sources if message["id"] == args.message_id), None)
             if not source or not isinstance(source.get("content"), str) or args.start < 0 or args.end <= args.start:
@@ -295,8 +313,6 @@ def session_command(args, ctx):
                     "version": 1, "expected_head": checkpoint["id"], "settings_sha256": digest(engine.settings)})
             return {"queued": True, "published": False, "source_id": source["id"], "next": "Run /compress to publish the protected handoff"}
         raise EmberfoldError("COMMAND_INVALID")
-    finally:
-        database.close()
 
 
 def handle_cli(args, ctx):
