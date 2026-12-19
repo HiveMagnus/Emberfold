@@ -20,8 +20,9 @@ jobs:
       packages: write
       attestations: write
       id-token: write
-    uses: HiveMagnus/Hive/.github/workflows/product-runtime-rebuild.yml@a0a8f4445b5ca500d0353afcba10e4f68255784b
+    uses: HiveMagnus/Hive/.github/workflows/product-runtime-rebuild.yml@a0a3fe683019a3c0e9cf5caf14133867fc9387f5
     with:
       node-version: '26.15.1'
+      rebuild-number: '2'
       images: >-
-        [{"name":"emberfold","version":"0.11.1","file":"Dockerfile","revision":"46962843200cd1169d4fb7fc6ad8013ba1217bcc","buildArgs":"RUNTIME_IMAGE=ghcr.io/hivemagnus/hive-node-runtime:26.15.1-1@sha256:14e2fc452bcad0b0a343da1286384710b0046c3911e6e09202ff632e410ef2cc"}]
+        [{"name":"emberfold","version":"0.11.2","file":"Dockerfile"}]
