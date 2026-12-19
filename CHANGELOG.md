@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## [0.11.2] - 2026-12-19
+
+- Reduce repeated serialization during deterministic context fitting and reuse source indexes during checkpoint validation.
+- Ship the service with the Node.js 26.15.1 runtime.
+
+## Hermes Plugin 0.2.2 - 2026-12-19
+
+- Accept Hermes tool calls with provider replay metadata during compaction while preserving the original messages for replay and recall.
+- Use Hermes’s saved system prompt and tool definitions for preflight compaction when resuming a conversation before its first provider request.
+- Keep the exact Emberfold 0.8.1 dependency and the existing checkpoint format.
+
 ## [0.11.1] - 2026-12-16
 
 - Update the HTTP service to HiveCommon 0.13.0. The library, CLI and service remain versioned together.
@@ -96,7 +107,7 @@
   the Hermes plugin version, links into a Hive suite release, and "Hive X.Y.Z pins …" claims,
   which name no version because the signed suite release manifest is their only source.
 
-## Hermes Plugin 0.2.1 - Unreleased
+## Hermes Plugin 0.2.1 - 2026-12-07
 
 - `tokenizer_url` is sent the conversation to count its tokens, so it is now used only over
   HTTPS, on a loopback address, or when it is the model server the requests already go to

@@ -36,7 +36,7 @@ suite's `full` profile runs the service image; the library and CLI work on their
 
 ## Install
 
-The three packages are published on npm at the same version (currently `0.11.1`):
+The three packages are published on npm at the same version (currently `0.11.2`):
 
 ```bash
 npm install @hivemagnus/emberfold            # library
@@ -70,11 +70,13 @@ The service and CLI accept `http`, opt-in `emberpath` (an Emberpath gateway; see
 ## Hermes Agent
 
 The [standard Hermes plugin](integrations/emberfold-hermes/README.md) runs
-Emberfold locally and reuses Hermes's compression model and credentials. Install
-[Hermes Plugin 0.2.1](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.1):
+Emberfold locally and reuses Hermes's compression model and credentials. Use the full
+commit in the installation command published with
+[Hermes Plugin 0.2.2](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.2)
+in place of `RELEASE_COMMIT`:
 
 ```bash
-hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref 57c5f534d42259dc60b3c0eb9f7aee739cd91754 --enable
+hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref RELEASE_COMMIT --enable
 hermes emberfold setup
 hermes emberfold status --json
 ```
@@ -86,7 +88,7 @@ verifying a real session. Installation alone is not activation.
 
 No Emberfold account, remote service, or Hermes fork is required. Existing memory
 providers remain independent. The plugin is versioned separately from the core:
-plugin `0.2.1` pins `@hivemagnus/emberfold@0.8.1`. Follow the plugin's
+plugin `0.2.2` pins `@hivemagnus/emberfold@0.8.1`. Follow the plugin's
 [onboarding and rollback guide](integrations/emberfold-hermes/README.md) and
 [scoped adoption checklist](integrations/emberfold-hermes/DEPLOYMENT.md).
 
