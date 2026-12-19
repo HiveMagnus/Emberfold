@@ -206,6 +206,14 @@ def normalize(message):
         raise EmberfoldError("SOURCE_ROLE_UNSUPPORTED")
     if not isinstance(body["content"], (str, type(None))):
         body["content"] = "Opaque protected source " + digest(body)
+    # Hermes uses these fields for provider replay. Keep them on the original
+    # message and pass only the portable tool call to Emberfold.
+    if isinstance(body.get("tool_calls"), list):
+        body["tool_calls"] = [
+            {key: value for key, value in call.items() if key not in {"call_id", "response_item_id", "_codex_output_index"}}
+            if isinstance(call, dict) else call
+            for call in body["tool_calls"]
+        ]
     return {"id": message_id(message), **body}
 
 

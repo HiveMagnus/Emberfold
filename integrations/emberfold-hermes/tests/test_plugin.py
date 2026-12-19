@@ -58,7 +58,7 @@ class Summarizer:
             identity = "item-" + excerpt["message_id"]
             if any(item["id"] == identity for item in items):
                 continue
-            items.append({"id": identity, "kind": "open_item", "text": excerpt["text"][:80],
+            items.append({"id": identity, "kind": "open_item", "text": excerpt["text"][:80] or "Recorded tool call.",
                           "source_message_ids": [excerpt["message_id"]], "historical_status": "historical_unverified",
                           "epistemic_status": "unresolved", "supersedes": [], "resolves": []})
         return types.SimpleNamespace(text=json.dumps({"items": items}), provider="synthetic", model="synthetic")
@@ -172,11 +172,25 @@ class EngineTests(unittest.TestCase):
         messages = self.initial()
         current = [{"message_uid": "parallel-user", "role": "user", "content": "Current request"},
                    {"message_uid": "parallel-call", "role": "assistant", "content": None, "reasoning_content": "retained",
-                    "tool_calls": [{"id": identity, "type": "function", "function": {"name": "read", "arguments": "{}"}} for identity in ("call-a", "call-b")]},
+                    "tool_calls": [{"id": identity, "call_id": identity, "response_item_id": f"fc_{identity}", "_codex_output_index": index,
+                                    "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                                   for index, identity in enumerate(("call-a", "call-b"))]},
                    *[{"message_uid": identity, "role": "tool", "tool_call_id": identity, "content": "observed"} for identity in ("call-a", "call-b")]]
         self.database.commit([*messages, *current])
         output = self.engine.compress(self.database.active)
         self.assertEqual(output[-4:], current)
+
+        self.database.commit([*output, *turns(start=10, count=3)])
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        output = self.engine.compress(self.database.active)
+        checkpoint = engine_module.checkpoint_in(output)
+        self.assertTrue({message["message_uid"] for message in current} <= set(checkpoint["source_message_ids"]))
+        self.database.commit(output)
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        recall = json.loads(restarted.handle_tool_call("emberfold_recall", {"message_ids": ["parallel-call", "call-a", "call-b"]}))
+        self.assertEqual(recall["messages"], current[1:])
 
     def test_incomplete_transaction_is_rejected(self):
         messages = self.initial()
