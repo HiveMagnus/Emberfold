@@ -206,6 +206,14 @@ def normalize(message):
         raise EmberfoldError("SOURCE_ROLE_UNSUPPORTED")
     if not isinstance(body["content"], (str, type(None))):
         body["content"] = "Opaque protected source " + digest(body)
+    # Hermes uses these fields for provider replay. Keep them on the original
+    # message and pass only the portable tool call to Emberfold.
+    if isinstance(body.get("tool_calls"), list):
+        body["tool_calls"] = [
+            {key: value for key, value in call.items() if key not in {"call_id", "response_item_id", "_codex_output_index"}}
+            if isinstance(call, dict) else call
+            for call in body["tool_calls"]
+        ]
     return {"id": message_id(message), **body}
 
 
@@ -448,6 +456,24 @@ class EmberfoldEngine(ContextEngine):
                       timeout=self.settings["timeout_seconds"], focus=getattr(self, "_focus_topic", ""), cancelled=lambda: bool(
                           callable(check := getattr(self, "_compression_cancelled_check", None)) and check()))
 
+    def _request_snapshot(self):
+        with _request_lock:
+            observed = copy.deepcopy(_requests.get((str(self.home), self.session_id), {}))
+        if observed or not self.database:
+            return observed
+        # Turn-start compaction can run before Hermes builds its first provider
+        # request. Use the same saved system prompt and tool pin Hermes resumes.
+        session = self.database.get_session(self.session_id) or {}
+        try:
+            pin = json.loads(session.get("tool_names") or "null")
+        except (TypeError, ValueError):
+            pin = None
+        tools = pin.get("tools") if isinstance(pin, dict) else pin
+        if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
+            raise EmberfoldError("REQUEST_TOOLS_UNOBSERVED: no provider request or saved tool definitions for this session")
+        self._token_limitations.add("Preflight used the session's saved prompt and tool definitions before a provider request was observed.")
+        return {"tools": tools, "system_prompt": session.get("system_prompt")}
+
     def _prepare(self, messages, force, rebuild=False):
         if not self.namespace:
             raise EmberfoldError("SESSION_UNBOUND")
@@ -497,13 +523,10 @@ class EmberfoldEngine(ContextEngine):
         policy = self._policy()
         self._verify_policy(None if rebuild else checkpoint, policy)
         protections = load_protections(self.home, self.namespace)
-        with _request_lock:
-            observed = copy.deepcopy(_requests.get((str(self.home), self.session_id), {}))
-        if self.database and not observed:
-            raise EmberfoldError("REQUEST_TOOLS_UNOBSERVED: send a normal turn before manual compaction")
-        tools = observed.get("tools", [])
-        output_reserve = observed.get("max_tokens") or self.settings["output_reserve_tokens"]
-        instructions = "\n\n".join(str(message.get("content") or "") for message in messages if message["role"] == "system") or str(observed.get("system_prompt") or "")
+        snapshot = self._request_snapshot()
+        tools = snapshot.get("tools", [])
+        output_reserve = snapshot.get("max_tokens") or self.settings["output_reserve_tokens"]
+        instructions = "\n\n".join(str(message.get("content") or "") for message in messages if message["role"] == "system") or str(snapshot.get("system_prompt") or "")
         request = {"schema_version": 1, "namespace": self.namespace, "instructions": instructions,
                    "current": current, "history": history, "exchanges": boundaries, "tools": tools,
                    "checkpoint": checkpoint, "protected": protections, "policy": policy,
