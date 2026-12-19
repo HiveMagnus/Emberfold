@@ -42,14 +42,16 @@ const SummaryReplySchema = z.union([
   z.object({ invalid_summary: z.literal(true) }).strict()
 ]);
 
-function automaticWindow(request: PrepareRequest, preflight: PrepareResult): PrepareRequest {
+function compactionWindow(request: PrepareRequest, preflight: PrepareResult): PrepareRequest {
   const { input_tokens: measured, max_input_tokens: limit } = preflight.tokens;
   const threshold = limit * request.policy.trigger_ratio;
-  if (measured < threshold) return request;
-  // Restore headroom below the trigger for routine compaction. After a hard
-  // overflow, fit the request first. Later exchanges stay verbatim.
-  const headroom = Math.min(threshold * 0.04, request.policy.summarizer_input_tokens / 4);
-  const target = measured - (preflight.fits ? threshold : limit) + headroom + request.policy.summary_max_tokens;
+  const summarizerInput = request.policy.summarizer_input_tokens;
+  if (request.force ? preflight.fits && measured <= summarizerInput : measured < threshold) return request;
+  // Restore headroom for routine compaction. A manual request that already
+  // fits can make progress in one summary batch. A hard overflow must fit first.
+  const headroom = Math.min(threshold * 0.04, summarizerInput / 4);
+  const target = request.force && preflight.fits ? summarizerInput * 0.6 :
+    measured - (preflight.fits ? threshold : limit) + headroom + request.policy.summary_max_tokens;
   const requestBytes = Buffer.byteLength(canonical([preflight.messages, request.tools]));
   const targetBytes = target * requestBytes / measured;
   const covered = new Set(request.checkpoint?.source_message_ids);
@@ -82,8 +84,8 @@ async function prepare(
   payload: z.infer<typeof PrepareRequestSchema>, adapters: Adapters, receivedSummary: () => boolean
 ): Promise<unknown> {
   if (payload.dry_run) return prepareContext(payload, adapters);
-  const preflight = payload.force ? null : await prepareContext({ ...payload, dry_run: true }, adapters);
-  const planned = preflight ? automaticWindow(payload, preflight) : payload;
+  const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
+  const planned = compactionWindow(payload, preflight);
   try {
     try {
       return await prepareContext(planned, adapters);
@@ -95,7 +97,7 @@ async function prepare(
     const rejectedSummary = receivedSummary() && (error instanceof SyntaxError || error instanceof z.ZodError ||
       error instanceof Error && error.message.startsWith('INVALID_SUMMARY:'));
     if (!rejectedSummary) throw error;
-    if (preflight?.fits) return { ...preflight, limitations: ['Automatic compaction rejected an invalid summary and kept the fitting request intact.'] };
+    if (!payload.force && preflight.fits) return { ...preflight, limitations: ['Automatic compaction rejected an invalid summary and kept the fitting request intact.'] };
     throw new Error('INVALID_SUMMARY');
   }
 }

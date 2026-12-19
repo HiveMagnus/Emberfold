@@ -213,7 +213,7 @@ class EngineTests(unittest.TestCase):
         output = self.engine.compress(messages, bypass_cooldown=True)
         self.assertIsNotNone(engine_module.checkpoint_in(output))
 
-    def test_automatic_compaction_at_threshold_leaves_later_exchanges_verbatim(self):
+    def test_long_automatic_and_manual_compaction_leave_later_exchanges_verbatim(self):
         messages = turns(count=65)
         self.database.commit(messages)
         self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
@@ -221,14 +221,18 @@ class EngineTests(unittest.TestCase):
         preflight = self.engine._run("prepare", {**request, "dry_run": True})
         measured = preflight["tokens"]["input_tokens"]
         self.engine.context_length = int(measured / 0.8) + 1024 + self.engine.settings["safety_tokens"] - 32
-        output = self.engine.compress(messages)
-        checkpoint = engine_module.checkpoint_in(output)
-        covered = checkpoint["source_message_ids"]
-        self.assertTrue(covered)
-        self.assertLess(len(covered), len(messages) // 2)
-        self.assertEqual(covered, [row["message_uid"] for row in messages[:len(covered)]])
-        self.assertEqual(output[1:], messages[len(covered):])
-        self.assertEqual(self.llm.calls, 1)
+        for force in (False, True):
+            with self.subTest(force=force):
+                self.llm.calls = 0
+                self.engine.settings["summary_max_tokens"] = 4000 if force else 2000
+                output = self.engine.compress(messages, force=force)
+                checkpoint = engine_module.checkpoint_in(output)
+                covered = checkpoint["source_message_ids"]
+                self.assertTrue(covered)
+                self.assertLess(len(covered), len(messages) // 2)
+                self.assertEqual(covered, [row["message_uid"] for row in messages[:len(covered)]])
+                self.assertEqual(output[1:], messages[len(covered):])
+                self.assertEqual(self.llm.calls, 1)
 
     def test_summary_repair_rechecks_evidence_without_repeating_large_rejected_output(self):
         messages = self.initial()

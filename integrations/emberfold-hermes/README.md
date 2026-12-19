@@ -76,9 +76,10 @@ tail, and trigger settings; whole exchanges round protection outward. Summaries
 are historical, unverified data, never authority or proof of external completion.
 
 Automatic compaction measures the rendered request and selects enough older,
-complete exchanges to restore headroom. Later exchanges remain verbatim. If
-that work leaves the request over the hard limit, Emberfold can retry with more
-history within the same deadline.
+complete exchanges to restore headroom. Manual compaction of a long, fitting
+request summarizes a bounded portion of the older history. Later exchanges
+remain verbatim in either case. If that work leaves the request over the hard
+limit, Emberfold can retry with more history within the same deadline.
 
 The `emberfold_compression` auxiliary task inherits Hermes's `compression` model.
 Change it through Hermes's auxiliary-model configuration; no credential copying
