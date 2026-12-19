@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## Hermes Plugin 0.2.4 - 2026-12-19
+
+- Pin Emberfold core 0.11.2. Verify checkpoint continuity and exact source recovery with the previous 0.8.1 reader.
+- Document the Ardent and Hermes compatibility and deployment checks for each core release.
+
 ## Hermes Plugin 0.2.3 - 2026-12-19
 
 - Recover cold manual compaction from Hermes's session binding and committed transcript.
