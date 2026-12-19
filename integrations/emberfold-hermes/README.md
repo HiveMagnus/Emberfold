@@ -54,6 +54,11 @@ successful compaction by itself. A synthetic setup check never establishes
 runtime activation. Use `doctor --json` and native compaction/recovery checks
 before promotion.
 
+`last_compaction` records the most recent attempt's outcome, elapsed time,
+tokenizer and summarizer call counts, and a bounded error code if it failed.
+A prepared candidate still needs Hermes's commit. Inspect the session to
+confirm which checkpoint Hermes committed.
+
 If Node dependencies were skipped or removed by a forced reinstall, review
 `setup --check --json`, then explicitly repair with `setup --install-deps`.
 Repair reruns guided setup and its synthetic model check. Keep the existing
@@ -69,6 +74,15 @@ Automatic compression and native `/compress [focus]` use Emberfold. New installs
 keep two recent complete exchanges. Setup also inherits stronger existing head,
 tail, and trigger settings; whole exchanges round protection outward. Summaries
 are historical, unverified data, never authority or proof of external completion.
+
+Automatic compaction measures the rendered request and selects enough older,
+complete exchanges to restore headroom. Manual compaction of a long, fitting
+request summarizes a bounded portion of the older history. Later exchanges
+remain verbatim in either case. If that work leaves the request over the hard
+limit, Emberfold can retry with more history within the same deadline.
+When Hermes's own estimate exceeds its hard window, Emberfold attempts to
+reduce the request even if its rendered measurement fits. This allows the
+request to pass Hermes's preflight guard on a subsequent check.
 
 The `emberfold_compression` auxiliary task inherits Hermes's `compression` model.
 Change it through Hermes's auxiliary-model configuration; no credential copying
@@ -125,6 +139,8 @@ durable `message_uid`. During automatic preflight, an unpersisted current exchan
 remains exact and outside checkpoint sources; temporary protocol identities never
 enter the transcript. Compression is bounded to 10,000 source rows, 16 MiB protocol
 messages, 600 seconds maximum, and the configured summarization work limit.
+The configured deadline spans preparation, model and tokenizer calls, counting
+the final handoff, and checkpoint validation.
 Externally owned `codex_app_server` context is not supported. Before the first
 provider request in a resumed session, compression uses Hermes's saved system
 prompt, complete saved tool definitions, and the configured output reserve.

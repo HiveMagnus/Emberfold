@@ -130,12 +130,135 @@ class EngineTests(unittest.TestCase):
         self.engine.on_session_start("session-1", boundary_reason="compression")
         self.assertEqual(len(list((self.home / "plugin-data/emberfold-hermes").glob("*.head.json"))), 1)
 
+    def test_cold_manual_compaction_with_only_the_host_bind_hook(self):
+        messages = turns()
+        self.database.commit(messages)
+        self.database.session = {"tool_names": '{"version":"example","tools":[]}', "system_prompt": "Synthetic system prompt."}
+        cold = self.engine.clone_for_agent()
+        cold.bind_session_state(self.database, "cold-manual")
+        cold.context_length = 196608
+        output = cold.compress(messages, force=True)
+        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertEqual(self.database.originals, messages)
+        self.assertFalse(list(engine_module.data_path(self.home).glob("*.head.json")))
+        self.database.commit(output)
+        cold.on_session_start("cold-manual", boundary_reason="compression")
+        recovered = json.loads(cold.handle_tool_call("emberfold_recall", {"message_ids": ["user-0"]}))
+        self.assertEqual(recovered["messages"], [messages[0]])
+
+    def test_cold_bind_uses_host_persistence_for_projection_lineage_and_tool_pin(self):
+        messages = turns()
+        self.database.commit(messages)
+        active = object()
+        all_rows = object()
+        transcript = types.ModuleType("persistence.conversation.messages")
+        transcript.TranscriptRead = types.SimpleNamespace
+        transcript.TranscriptView = types.SimpleNamespace(ACTIVE=active, ALL=all_rows)
+        reads = []
+
+        def read_rows(session_id, query):
+            self.assertEqual(session_id, "cold-leaf")
+            self.assertEqual(query.include_lineage, query.view is all_rows)
+            self.assertEqual(query.limit, engine_module.SOURCE_LIMIT + 1)
+            reads.append(query.view)
+            rows = self.database.get_messages(session_id, include_inactive=query.include_lineage)
+            return [types.SimpleNamespace(as_wire_row=lambda row=row: row) for row in rows]
+
+        row = {"tool_names": '{"version":"example","tools":[]}', "system_prompt": "Synthetic system prompt."}
+        storage = types.SimpleNamespace(
+            sessions=types.SimpleNamespace(get=lambda _: types.SimpleNamespace(as_session_row=lambda: row)),
+            messages=types.SimpleNamespace(read_transcript=read_rows),
+            lineage=types.SimpleNamespace(lineage=lambda _: ["cold-root", "cold-leaf"]),
+        )
+        with patch.dict(sys.modules, {transcript.__name__: transcript}):
+            cold = self.engine.clone_for_agent()
+            cold.bind_session_state(session_id="cold-leaf", persistence=storage)
+            cold.context_length = 32000
+            output = cold.compress(messages, force=True)
+            checkpoint = engine_module.checkpoint_in(output)
+            self.assertEqual(checkpoint["namespace"], engine_module.namespace_for(None, "cold-root", self.home))
+            self.assertIn(active, reads)
+            self.assertIn(all_rows, reads)
+            self.database.commit(output)
+            cold.on_session_start("cold-leaf", persistence=storage)
+            with self.assertRaisesRegex(protocol.EmberfoldError, "profile or conversation mismatch"):
+                engine_module.namespace_for(None, "cold-leaf", self.home / "other", persistence=storage, checkpoint=checkpoint)
+
+    def test_compaction_deadline_does_not_reset_after_prepare(self):
+        messages = self.initial()
+        checkpoint = engine_module.checkpoint_in(self.engine.compress(messages, force=True))
+        calls = []
+        now = [0.]
+
+        def worker(operation, payload, callback, *, timeout, **kwargs):
+            calls.append((operation, timeout))
+            now[0] += 0.75
+            if operation == "prepare":
+                return {"candidate_checkpoint": checkpoint}
+            raise AssertionError("Final counting started after the operation deadline")
+
+        self.engine.settings["timeout_seconds"] = 0.8
+        with patch.object(engine_module, "worker", worker), patch.object(engine_module.time, "monotonic", lambda: now[0]):
+            with self.assertRaisesRegex(protocol.EmberfoldError, "^COMPACTION_TIMEOUT$"):
+                self.engine.compress(messages, force=True)
+        self.assertEqual(calls, [("prepare", 0.8)])
+        attempt = json.loads((engine_module.data_path(self.home) / "last-compaction.json").read_text())
+        self.assertEqual((attempt["outcome"], attempt["error"], attempt["latency_ms"]), ("failed", "COMPACTION_TIMEOUT", 750))
+        self.assertEqual(self.database.active, messages)
+
     def test_automatic_compaction_checks_budget_even_under_host_pressure(self):
         messages = self.initial()
         self.assertIs(self.engine.compress(messages, current_tokens=31000), messages)
         self.assertEqual(self.llm.calls, 0)
         output = self.engine.compress(messages, bypass_cooldown=True)
         self.assertIsNotNone(engine_module.checkpoint_in(output))
+
+    def test_host_hard_window_guard_requests_compaction_even_if_measurement_fits(self):
+        messages = self.initial()
+        window = self.engine.context_length
+        self.assertIs(self.engine.compress(messages, current_tokens=window), messages)
+        self.assertEqual(self.llm.calls, 0)
+        output = self.engine.compress(messages, current_tokens=window + 1)
+        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIn("Hermes's hard context guard", " ".join(self.engine.last_result["limitations"]))
+
+    def test_long_automatic_and_manual_compaction_leave_later_exchanges_verbatim(self):
+        messages = turns(count=65)
+        self.database.commit(messages)
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
+        request, *_ = self.engine._prepare(messages, False)
+        preflight = self.engine._run("prepare", {**request, "dry_run": True})
+        measured = preflight["tokens"]["input_tokens"]
+        self.engine.context_length = int(measured / 0.8) + 1024 + self.engine.settings["safety_tokens"] - 32
+        for force in (False, True):
+            with self.subTest(force=force):
+                self.llm.calls = 0
+                self.engine.settings["summary_max_tokens"] = 4000 if force else 2000
+                output = self.engine.compress(messages, force=force)
+                checkpoint = engine_module.checkpoint_in(output)
+                covered = checkpoint["source_message_ids"]
+                self.assertTrue(covered)
+                self.assertLess(len(covered), len(messages) // 2)
+                self.assertEqual(covered, [row["message_uid"] for row in messages[:len(covered)]])
+                self.assertEqual(output[1:], messages[len(covered):])
+                self.assertEqual(self.llm.calls, 1)
+
+    def test_summary_repair_rechecks_evidence_without_repeating_large_rejected_output(self):
+        messages = self.initial()
+        invalid = types.SimpleNamespace(text="*invalid response*" * 15000, provider="synthetic", model="synthetic")
+        prompts = []
+        original = self.llm.complete
+
+        def reject_then_summarize(**kwargs):
+            prompts.append(json.loads(kwargs["messages"][-1]["content"]))
+            return invalid if len(prompts) == 1 else original(**kwargs)
+
+        with patch.object(self.llm, "complete", side_effect=reject_then_summarize):
+            self.assertIsNotNone(engine_module.checkpoint_in(self.engine.compress(messages, force=True)))
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[0]["excerpts"], prompts[1]["excerpts"])
+        self.assertNotIn("rejected_candidate", prompts[1])
+        self.assertIn("validation_error", prompts[1])
 
     def test_first_provider_response_clears_post_compaction_latch(self):
         self.engine.awaiting_real_usage_after_compression = True
