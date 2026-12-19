@@ -696,7 +696,7 @@ class EmberfoldEngine(ContextEngine):
                 self.last_result = {"compacted": True, "tokens": counted["tokens"], "token_method": counted["method"],
                                     "generation": candidate["generation"], "protected_spans": result["protected_spans_verified"],
                                     "latency_ms": round((time.monotonic() - started) * 1000), "summarizer_usage": self._summary_usage,
-                                    "limitations": sorted(self._token_limitations),
+                                    "limitations": sorted(self._token_limitations | set(result["limitations"])),
                                     "provider": candidate["provider"], "model": candidate["model"]}
                 self.last_error = None
                 self.compression_count += 1

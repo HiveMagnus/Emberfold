@@ -260,6 +260,139 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn("rejected_candidate", prompts[1])
         self.assertIn("validation_error", prompts[1])
 
+    def test_fits_an_over_budget_valid_summary_without_splitting_corrections(self):
+        messages = self.initial()
+        self.engine.settings["summary_max_tokens"] = 480
+
+        def item(identity, kind, text, source_id, supersedes=None):
+            return {"id": identity, "kind": kind, "text": text,
+                    "source_message_ids": [source_id], "historical_status": "historical_unverified",
+                    "epistemic_status": "reported", "supersedes": supersedes or [], "resolves": []}
+
+        def complete(**kwargs):
+            excerpts = json.loads(kwargs["messages"][-1]["content"])["excerpts"]
+            old_id, correction_id = [part["message_id"] for part in excerpts[:2]]
+            items = [
+                item("extra", "observation", "Inventory acknowledgments. " * 110, old_id),
+                item("old-draft", "canon", "The draft reference was green.", old_id),
+                item("correction", "correction", "ERRATA-017 changed the reference to amber.", correction_id, ["old-draft"]),
+            ]
+            return types.SimpleNamespace(text=json.dumps({"items": items}), provider="synthetic", model="synthetic")
+
+        with patch.object(self.llm, "complete", side_effect=complete) as model:
+            output = self.engine.compress(messages, force=True)
+        checkpoint = engine_module.checkpoint_in(output)
+        items = checkpoint["summary"]["items"]
+        self.assertEqual([item["id"] for item in items], ["old-draft", "correction"])
+        self.assertEqual(items[1]["text"], "ERRATA-017 changed the reference to amber.")
+        self.assertEqual(items[1]["supersedes"], ["old-draft"])
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(self.database.active, messages)
+        self.assertIn("Fitted valid summary items", " ".join(self.engine.last_result["limitations"]))
+
+    def test_manual_summary_excludes_an_unsupported_item_and_its_dependents_on_the_first_call(self):
+        messages = self.initial()
+        self.engine.settings["summary_max_tokens"] = 480
+
+        def complete(**kwargs):
+            source_id = json.loads(kwargs["messages"][-1]["content"])["excerpts"][0]["message_id"]
+            info = {"historical_status": "historical_unverified", "epistemic_status": "reported",
+                    "supersedes": [], "resolves": []}
+            items = [
+                dict(info, id="relevant", kind="correction", text="The new reference was amber.",
+                     source_message_ids=[source_id]),
+                dict(info, id="unsupported", kind="observation", text="Unverified inventory. " * 175,
+                     source_message_ids=["missing-original"]),
+                dict(info, id="dependent", kind="status", text="An inventory conclusion.",
+                     source_message_ids=[source_id], resolves=["unsupported"]),
+            ]
+            return types.SimpleNamespace(text=json.dumps({"items": items}), provider="synthetic", model="synthetic")
+
+        with patch.object(self.llm, "complete", side_effect=complete) as model:
+            output = self.engine.compress(messages, force=True)
+        items = engine_module.checkpoint_in(output)["summary"]["items"]
+        self.assertEqual([item["id"] for item in items], ["relevant"])
+        self.assertEqual(model.call_count, 1)
+        self.assertIn("Excluded unsupported summary items", " ".join(self.engine.last_result["limitations"]))
+        self.assertEqual(self.database.active, messages)
+
+    def test_later_summary_batch_restores_prior_targets_and_keeps_supported_corrections(self):
+        messages = [{"role": "system", "content": "Current policy is authoritative."}, *turns()]
+        messages[2]["content"] += "Synthetic lengthy tool report. " * 1250
+        self.database.commit(messages)
+        self.engine.settings["summarizer_input_tokens"] = 3500
+        self.engine.context_length = 64000
+        batches = []
+
+        def complete(**kwargs):
+            prompt = json.loads(kwargs["messages"][-1]["content"])
+            batches.append(prompt)
+            source_id = prompt["excerpts"][0]["message_id"]
+            info = {"historical_status": "historical_unverified", "epistemic_status": "reported",
+                    "supersedes": [], "resolves": []}
+            previous = prompt["previous"]["items"]
+            if not previous:
+                items = [dict(info, id="old-draft", kind="canon", text="The reference was green.",
+                              source_message_ids=[source_id])]
+            else:
+                items = [
+                    *[item for item in previous if item["id"] != "old-draft"],
+                    dict(info, id=f"correction-{len(batches)}", kind="correction", text="The cited correction says amber.",
+                         source_message_ids=[source_id], supersedes=["old-draft"]),
+                    dict(info, id=f"unsupported-{len(batches)}", kind="status", text="Unsubstantiated follow-up.",
+                         source_message_ids=[source_id], resolves=["absent-target"]),
+                ]
+            return types.SimpleNamespace(text=json.dumps({"items": items}), provider="synthetic", model="synthetic")
+
+        with patch.object(self.llm, "complete", side_effect=complete):
+            output = self.engine.compress(messages, force=True)
+        items = engine_module.checkpoint_in(output)["summary"]["items"]
+        self.assertGreater(len(batches), 1)
+        self.assertTrue(all("validation_error" not in batch for batch in batches))
+        self.assertIn("old-draft", {item["id"] for item in items})
+        self.assertEqual([item["supersedes"] for item in items if item["kind"] == "correction"],
+                         [["old-draft"]] * (len(batches) - 1))
+        self.assertTrue(all(not item["id"].startswith("unsupported-") for item in items))
+
+    def test_long_tool_payloads_are_bounded_in_summary_prompts_and_exact_on_recall(self):
+        rows = turns(count=8)
+        output_calls = []
+        tool_text = "Output header. " + "historical output " * 1200 + "Final result."
+        for index in range(30):
+            call_id = f"large-tool-call-{index}"
+            call = {"id": call_id, "call_id": call_id, "response_item_id": f"fc_large_{index}",
+                    "_codex_output_index": index, "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"' + "x" * 510 + '"}'}}
+            output_calls.extend([
+                {"role": "assistant", "message_uid": f"large-assistant-{index}", "content": None, "tool_calls": [call]},
+                {"role": "tool", "message_uid": f"large-tool-{index}", "content": tool_text, "tool_call_id": call_id},
+            ])
+        rows[1:1] = output_calls
+        first_call = output_calls[0]["tool_calls"][0]
+        self.database.commit(rows)
+        seen = []
+        original = self.llm.complete
+
+        def complete(**kwargs):
+            seen.extend(json.loads(kwargs["messages"][-1]["content"])["excerpts"])
+            return original(**kwargs)
+
+        with patch.object(self.llm, "complete", side_effect=complete):
+            output = self.engine.compress(rows, force=True)
+        payloads = [part for part in seen if part.get("tool_call_id", "").startswith("large-tool-call-")]
+        self.assertEqual(len(payloads), 30)
+        self.assertTrue(all(part["text"].startswith("Output header.") for part in payloads))
+        self.assertTrue(all(part["text"].endswith("Final result.") for part in payloads))
+        self.assertTrue(all(len(part["text"]) < 330 for part in payloads))
+        call_excerpt = next(part["tool_calls"][0] for part in seen if part.get("tool_calls"))
+        self.assertEqual(call_excerpt["id"], first_call["id"])
+        self.assertLess(len(call_excerpt["arguments"]), 160)
+        self.database.commit(output)
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["large-assistant-0", "large-tool-0"]}))
+        self.assertEqual(recalled["messages"][0]["tool_calls"], [first_call])
+        self.assertEqual(recalled["messages"][1]["content"], tool_text)
+
     def test_first_provider_response_clears_post_compaction_latch(self):
         self.engine.awaiting_real_usage_after_compression = True
         self.engine.update_from_response({"prompt_tokens": 16000})
