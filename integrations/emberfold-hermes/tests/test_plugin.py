@@ -68,6 +68,10 @@ class Database:
     def __init__(self):
         self.originals = []
         self.active = []
+        self.session = {}
+
+    def get_session(self, session_id):
+        return copy.deepcopy(self.session)
 
     def get_messages(self, session_id, include_inactive=False, **kwargs):
         return copy.deepcopy(self.originals if include_inactive else self.active)
@@ -316,6 +320,43 @@ class EngineTests(unittest.TestCase):
         self.database.commit(output)
         self.engine.on_session_start("session-1", boundary_reason="compression")
         self.assertFalse(any(message.get("message_uid", "").startswith("emberfold-pending-") for message in self.database.originals))
+
+    def test_resume_preflight_uses_saved_tools_before_first_request(self):
+        self.engine.bind_session_state(self.database, "resumed")
+        self.engine.on_session_start("resumed")
+        tool = {"type": "function", "function": {"name": "read", "description": "Synthetic tool"}}
+        self.database.session = {"tool_names": json.dumps({"version": "example", "tools": [tool]}),
+                                 "system_prompt": "Persisted system instructions."}
+        self.database.commit(turns())
+        messages = [*self.database.active, {"role": "user", "content": "Continue with the current request."}]
+        original_callback = self.engine._callback
+        counts = []
+
+        def capture(method, params):
+            if method == "count" and params["tools"]:
+                counts.append(params)
+            return original_callback(method, params)
+
+        self.engine._callback = capture
+        output = self.engine.compress(messages)
+        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertEqual(output[-1], messages[-1])
+        self.assertGreaterEqual(len(counts), 2)
+        for params in counts:
+            self.assertEqual(params["tools"], [tool])
+            self.assertEqual(params["messages"][0], {"role": "system", "content": "Persisted system instructions."})
+
+    def test_resume_without_a_usable_tool_snapshot_still_fails_closed(self):
+        self.engine.bind_session_state(self.database, "resumed")
+        self.engine.on_session_start("resumed")
+        messages = self.initial()
+        for pin in (None, "unresolved-host-storage-reference", '{"tools":["name-only"]}'):
+            with self.subTest(pin=pin):
+                self.database.session = {"tool_names": pin}
+                with self.assertRaisesRegex(protocol.EmberfoldError, "REQUEST_TOOLS_UNOBSERVED"):
+                    self.engine.compress(messages)
+        self.database.session = {"tool_names": '{"tools":[]}'}
+        self.assertIsNotNone(engine_module.checkpoint_in(self.engine.compress(messages)))
 
     def test_unpersisted_current_tool_transaction_retains_host_metadata(self):
         messages = self.initial()
