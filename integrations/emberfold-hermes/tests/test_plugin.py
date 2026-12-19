@@ -213,6 +213,40 @@ class EngineTests(unittest.TestCase):
         output = self.engine.compress(messages, bypass_cooldown=True)
         self.assertIsNotNone(engine_module.checkpoint_in(output))
 
+    def test_automatic_compaction_at_threshold_leaves_later_exchanges_verbatim(self):
+        messages = turns(count=65)
+        self.database.commit(messages)
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
+        request, *_ = self.engine._prepare(messages, False)
+        preflight = self.engine._run("prepare", {**request, "dry_run": True})
+        measured = preflight["tokens"]["input_tokens"]
+        self.engine.context_length = int(measured / 0.8) + 1024 + self.engine.settings["safety_tokens"] - 32
+        output = self.engine.compress(messages)
+        checkpoint = engine_module.checkpoint_in(output)
+        covered = checkpoint["source_message_ids"]
+        self.assertTrue(covered)
+        self.assertLess(len(covered), len(messages) // 2)
+        self.assertEqual(covered, [row["message_uid"] for row in messages[:len(covered)]])
+        self.assertEqual(output[1:], messages[len(covered):])
+        self.assertEqual(self.llm.calls, 1)
+
+    def test_summary_repair_rechecks_evidence_without_repeating_large_rejected_output(self):
+        messages = self.initial()
+        invalid = types.SimpleNamespace(text="*invalid response*" * 15000, provider="synthetic", model="synthetic")
+        prompts = []
+        original = self.llm.complete
+
+        def reject_then_summarize(**kwargs):
+            prompts.append(json.loads(kwargs["messages"][-1]["content"]))
+            return invalid if len(prompts) == 1 else original(**kwargs)
+
+        with patch.object(self.llm, "complete", side_effect=reject_then_summarize):
+            self.assertIsNotNone(engine_module.checkpoint_in(self.engine.compress(messages, force=True)))
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[0]["excerpts"], prompts[1]["excerpts"])
+        self.assertNotIn("rejected_candidate", prompts[1])
+        self.assertIn("validation_error", prompts[1])
+
     def test_first_provider_response_clears_post_compaction_latch(self):
         self.engine.awaiting_real_usage_after_compression = True
         self.engine.update_from_response({"prompt_tokens": 16000})
