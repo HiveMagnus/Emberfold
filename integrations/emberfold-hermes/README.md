@@ -89,6 +89,8 @@ and their relationship targets together. A manual compaction can keep
 supported items from a batch that also contains unsupported citations or
 relationships. The checkpoint still resolves back to retained original
 messages, including passages omitted from the visible summary.
+Summarization uses bounded previews of long tool outputs and arguments.
+Exact tool calls and results remain available through Emberfold recall.
 
 The `emberfold_compression` auxiliary task inherits Hermes's `compression` model.
 Change it through Hermes's auxiliary-model configuration; no credential copying

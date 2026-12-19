@@ -290,7 +290,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.database.active, messages)
         self.assertIn("Fitted valid summary items", " ".join(self.engine.last_result["limitations"]))
 
-    def test_manual_summary_repair_excludes_an_unsupported_item_and_its_dependents(self):
+    def test_manual_summary_excludes_an_unsupported_item_and_its_dependents_on_the_first_call(self):
         messages = self.initial()
         self.engine.settings["summary_max_tokens"] = 480
 
@@ -312,7 +312,7 @@ class EngineTests(unittest.TestCase):
             output = self.engine.compress(messages, force=True)
         items = engine_module.checkpoint_in(output)["summary"]["items"]
         self.assertEqual([item["id"] for item in items], ["relevant"])
-        self.assertEqual(model.call_count, 2)
+        self.assertEqual(model.call_count, 1)
         self.assertIn("Excluded unsupported summary items", " ".join(self.engine.last_result["limitations"]))
         self.assertEqual(self.database.active, messages)
 
@@ -353,6 +353,39 @@ class EngineTests(unittest.TestCase):
         self.assertEqual([item["supersedes"] for item in items if item["kind"] == "correction"],
                          [["old-draft"]] * (len(batches) - 1))
         self.assertTrue(all(not item["id"].startswith("unsupported-") for item in items))
+
+    def test_long_tool_payloads_are_bounded_in_summary_prompts_and_exact_on_recall(self):
+        rows = turns(count=8)
+        call = {"id": "large-tool-call", "call_id": "large-tool-call", "response_item_id": "fc_large",
+                "_codex_output_index": 0, "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path":"' + "x" * 510 + '"}'}}
+        tool_text = "Output header. " + "historical output " * 1200 + "Final result."
+        rows[1:1] = [
+            {"role": "assistant", "message_uid": "large-assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "message_uid": "large-tool", "content": tool_text, "tool_call_id": call["id"]},
+        ]
+        self.database.commit(rows)
+        seen = []
+        original = self.llm.complete
+
+        def complete(**kwargs):
+            seen.extend(json.loads(kwargs["messages"][-1]["content"])["excerpts"])
+            return original(**kwargs)
+
+        with patch.object(self.llm, "complete", side_effect=complete):
+            output = self.engine.compress(rows, force=True)
+        payload = next(part for part in seen if part.get("tool_call_id") == call["id"])
+        self.assertTrue(payload["text"].startswith("Output header."))
+        self.assertTrue(payload["text"].endswith("Final result."))
+        self.assertLess(len(payload["text"]), 450)
+        call_excerpt = next(part["tool_calls"][0] for part in seen if part.get("tool_calls"))
+        self.assertEqual(call_excerpt["id"], call["id"])
+        self.assertLess(len(call_excerpt["arguments"]), 160)
+        self.database.commit(output)
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["large-assistant", "large-tool"]}))
+        self.assertEqual(recalled["messages"][0]["tool_calls"], [call])
+        self.assertEqual(recalled["messages"][1]["content"], tool_text)
 
     def test_first_provider_response_clears_post_compaction_latch(self):
         self.engine.awaiting_real_usage_after_compression = True
