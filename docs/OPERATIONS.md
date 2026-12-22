@@ -204,7 +204,7 @@ unchanged. Configuration and plugin-version rollback never discard newer message
 
 ## Independent release streams
 
-The library, JSON CLI, and service are at `0.11.2`; the service image is a
+The library, JSON CLI, and service are at `0.11.3`; the service image is a
 linux/amd64 and linux/arm64 index with a build provenance attestation. Its
 runtime stage ships only Node: npm, npx, Corepack, Yarn, and apt are removed,
 so install nothing inside a running container. Hermes plugin `0.2.4` is published independently as

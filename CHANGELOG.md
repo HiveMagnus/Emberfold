@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.11.3] - 2026-12-22
+
+- Use HiveCommon 0.14.0 for the HTTP service and the patched Hive Node.js
+  runtime image. The core, service and CLI remain versioned together.
+  The checkpoint format is unchanged.
+
 ## Hermes Plugin 0.2.4 - 2026-12-19
 
 - Pin Emberfold core 0.11.2. Verify checkpoint continuity and exact source recovery with the previous 0.8.1 reader.
