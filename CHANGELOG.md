@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## Hermes Plugin 0.2.5 - 2026-12-22
+
+- Keep grounded items and their relationship targets together while fitting
+  summaries to the checkpoint budget. Bound previews of long tool messages
+  and preserve exact source text for recall.
+- Pin the worker to Emberfold 0.11.3.
+
 ## [0.11.3] - 2026-12-22
 
 - Use HiveCommon 0.14.0 for the HTTP service and the patched Hive Node.js
