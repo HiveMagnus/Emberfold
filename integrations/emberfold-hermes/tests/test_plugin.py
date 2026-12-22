@@ -920,7 +920,7 @@ class NodeRuntimeSecurityTests(unittest.TestCase):
 
     def test_plugin_pins_the_current_engine(self):
         manifest = json.loads((Path(__file__).resolve().parents[1] / 'package.json').read_text())
-        self.assertEqual(manifest['dependencies']['@hivemagnus/emberfold'], '0.11.2')
+        self.assertEqual(manifest['dependencies']['@hivemagnus/emberfold'], '0.11.3')
 
     def test_patched_node_security_minimums(self):
         with tempfile.TemporaryDirectory() as directory:
