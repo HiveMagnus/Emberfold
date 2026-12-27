@@ -553,6 +553,17 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(self.engine.awaiting_real_usage_after_compression)
         self.assertEqual(self.engine.last_prompt_tokens, 16000)
 
+    def test_context_use_includes_cached_prompt_tokens(self):
+        usage = {"input_tokens": 703, "output_tokens": 877, "cache_read_tokens": 147068, "cache_write_tokens": 0}
+        for extra in ({"prompt_tokens": 147771, "completion_tokens": 877, "total_tokens": 148648}, {}):
+            with self.subTest(prompt_tokens=bool(extra)):
+                self.engine.update_from_response({**usage, **extra})
+                self.assertEqual(self.engine.last_prompt_tokens, 147771)
+                self.assertEqual(self.engine.last_completion_tokens, 877)
+                self.assertEqual(self.engine.last_total_tokens, 148648)
+        self.engine.update_from_response({})
+        self.assertEqual(self.engine.last_prompt_tokens, 0)
+
     def test_automatic_compaction_keeps_a_fitting_request_if_the_summary_is_invalid(self):
         messages = self.initial()
         self.engine.context_length = 16000
