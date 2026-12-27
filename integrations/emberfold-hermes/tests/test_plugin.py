@@ -662,10 +662,133 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(protocol.EmberfoldError):
             self.engine.compress(messages, force=True)
 
+    def tool_heavy_opening(self):
+        """An opening request answered with many tool calls, followed by ordinary exchanges."""
+        opening = [{"role": "user", "message_uid": "opening", "content": "Opening request: catalogue the \U0001f98a synthetic archive."}]
+        for index in range(12):
+            call = {"id": f"call-{index}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+            opening.extend([{"role": "assistant", "message_uid": f"open-call-{index}", "content": None, "tool_calls": [call]},
+                            {"role": "tool", "message_uid": f"open-result-{index}", "tool_call_id": call["id"], "content": f"Listing {index}. " * 60}])
+        return [*opening, {"role": "assistant", "message_uid": "open-done", "content": "Catalogued."}, *turns()]
+
+    def test_long_opening_exchange_is_summarized_with_its_request_kept_exactly(self):
+        messages = self.tool_heavy_opening()
+        self.database.commit(messages)
+        self.engine.protect_first_n = 3
+        output = self.engine.compress(messages, force=True)
+        checkpoint = engine_module.checkpoint_in(output)
+        self.assertIn("open-result-0", checkpoint["source_message_ids"])
+        self.assertFalse(any(str(message.get("message_uid")).startswith("open-") for message in output))
+        self.assertEqual([span["text"] for span in checkpoint["protected"]], [messages[0]["content"]])
+        self.assertIn(messages[0]["content"], output[1]["content"])
+        self.assertFalse(list(engine_module.data_path(self.home).glob("*.protected.json")))
+        # The pin belongs to the start of the conversation. Later passes neither drop it nor pin what follows the checkpoint.
+        self.database.commit(output)
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        grown = [*copy.deepcopy(self.database.active), *turns(20, 4)]
+        self.database.commit(grown)
+        again = engine_module.checkpoint_in(self.engine.compress(grown, force=True))
+        self.assertEqual(again["generation"], 2)
+        self.assertEqual(again["protected"], checkpoint["protected"])
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["open-result-0"]}))
+        self.assertEqual(recalled["messages"][0]["content"], messages[2]["content"])
+
+    def test_short_opening_exchange_stays_whole(self):
+        messages = self.initial()[1:]
+        self.engine.protect_first_n = 3
+        output = self.engine.compress(messages, force=True)
+        checkpoint = engine_module.checkpoint_in(output)
+        self.assertNotIn("user-0", checkpoint["source_message_ids"])
+        self.assertEqual([message for message in output if message.get("message_uid") in {"user-0", "assistant-0"}], messages[:2])
+        self.assertEqual([span["message_id"] for span in checkpoint["protected"]], ["user-1"])
+
+    def test_oversized_opening_request_is_not_pinned(self):
+        messages = self.tool_heavy_opening()
+        messages[0]["content"] = "Pasted reference text. " * 400
+        self.database.commit(messages)
+        self.engine.protect_first_n = 3
+        checkpoint = engine_module.checkpoint_in(self.engine.compress(messages, force=True))
+        self.assertIn("opening", checkpoint["source_message_ids"])
+        self.assertEqual(checkpoint["protected"], [])
+
+    def test_opening_kept_by_an_older_checkpoint_is_summarized_later_as_older_evidence(self):
+        messages = self.tool_heavy_opening()
+        self.database.commit(messages)
+        self.engine.protect_first_n = 3
+        # Plugin 0.2.6 kept the opening exchange whole and covered the exchanges after it.
+        request, *_ = self.engine._prepare(messages, True)
+        request["protected"] = []
+        request["exchanges"][0]["completed"] = False
+        candidate = self.engine._run("prepare", request)["candidate_checkpoint"]
+        self.assertNotIn("opening", candidate["source_message_ids"])
+        handoff = {"role": "assistant", "_compressed_summary": True, "content": engine_module.WARNING + engine_module.MARKER + engine_module.canonical({
+            "version": 1, "checkpoint": candidate, "adapter_policy_sha256": engine_module.digest(self.engine.settings), "rebuild_from": None})}
+        active = [handoff, *(message for message in messages if message["message_uid"] not in candidate["source_message_ids"])]
+        self.database.commit(active)
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        grown = [*copy.deepcopy(self.database.active), *turns(20, 4)]
+        self.database.commit(grown)
+        prompts = []
+        complete = self.llm.complete
+        with patch.object(self.llm, "complete", side_effect=lambda **kwargs: prompts.append(json.loads(kwargs["messages"][-1]["content"])) or complete(**kwargs)):
+            checkpoint = engine_module.checkpoint_in(self.engine.compress(grown, force=True))
+        self.assertEqual(checkpoint["generation"], 2)
+        self.assertIn("open-result-0", checkpoint["source_message_ids"])
+        self.assertEqual(checkpoint["protected"][0]["message_id"], "opening")
+        marked = {excerpt["message_id"]: excerpt.get("older_than_previous", False) for prompt in prompts for excerpt in prompt["excerpts"]}
+        self.assertTrue(marked["opening"] and marked["open-result-0"])
+        self.assertFalse(any(older for identity, older in marked.items() if not identity.startswith("open")))
+        self.assertIn("never correct, supersede or reopen", prompts[0]["chronology"])
+        self.assertIn("do not record their requests, questions or pending work as open items", prompts[0]["chronology"])
+
+    def test_old_media_is_summarized_as_text_and_retained_media_has_a_flat_cost(self):
+        data = "data:image/png;base64," + "iVBORw0KGgo" * 20000
+        image = {"type": "image_url", "image_url": {"url": data}}
+        messages = self.initial()[1:]
+        messages[2]["content"] = [{"type": "text", "text": "What does this synthetic chart show?"}, image]
+        messages[4]["content"] = [{"type": "input_audio", "input_audio": {"data": "UklGR" * 100, "format": "wav"}}]
+        messages[-2]["content"] = [{"type": "text", "text": "Compare it with this one."}, image]
+        self.database.active = self.database.originals = copy.deepcopy(messages)
+        prompts = []
+        complete = self.llm.complete
+        with patch.object(self.llm, "complete", side_effect=lambda **kwargs: prompts.append(str(kwargs["messages"])) or complete(**kwargs)):
+            output = self.engine.compress(messages, force=True)
+        checkpoint = engine_module.checkpoint_in(output)
+        self.assertTrue({"user-1", "user-2"} <= set(checkpoint["source_message_ids"]))
+        self.assertIn("What does this synthetic chart show?", " ".join(prompts))
+        self.assertIn("[image omitted: sha256 " + engine_module.digest(image) + "]", " ".join(prompts))
+        self.assertNotIn("iVBORw0KGgo", " ".join(prompts) + json.dumps(checkpoint))
+        # The current image is still sent unchanged, at a flat cost rather than the size of its encoded data.
+        self.assertEqual(output[-2], messages[-2])
+        self.assertLess(self.engine.last_result["tokens"], 32000)
+        self.assertGreater(self.engine.last_result["tokens"], engine_module.MEDIA_TOKENS)
+        self.assertEqual(self.engine.last_result["token_method"], "estimate")
+        self.assertIn("flat estimated token cost", " ".join(self.engine.last_result["limitations"]))
+        self.database.commit(output)
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["user-1"]}))["messages"][0]
+        self.assertTrue(recalled["content"].startswith("What does this synthetic chart show?\n[image omitted"))
+        self.assertEqual(next(row for row in self.database.originals if row["message_uid"] == "user-1")["content"][1], image)
+
+    def test_retained_media_is_refused_when_measured_tokens_are_required(self):
+        messages = self.initial()
+        messages[-2]["content"] = [{"type": "text", "text": "Look."}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        self.database.active = self.database.originals = copy.deepcopy(messages)
+        self.engine.settings["require_measured_tokens"] = True
+        with self.assertRaisesRegex(protocol.EmberfoldError, "^TOKENIZER_UNAVAILABLE"):
+            self.engine.compress(messages, force=True)
+
+    def test_native_tool_images_and_unknown_parts(self):
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        tool = {"_multimodal": True, "content": [{"type": "text", "text": "Image loaded."}, image], "text_summary": "Image attached."}
+        self.assertEqual(engine_module.without_media(tool), "Image loaded.\n[image omitted: sha256 " + engine_module.digest(image) + "]")
+        self.assertIsNone(engine_module.without_media([{"type": "text", "text": "x"}, {"type": "encrypted_blob", "data": "x"}]))
+        self.assertIsNone(engine_module.without_media("[image omitted]"))
+        self.assertIsNone(engine_module.without_media([]))
+
     def test_opaque_content_and_stronger_recent_window_preserved(self):
         self.engine.protect_last_n = 8
         messages = self.initial()
-        messages[3]["content"] = [{"type": "image_url", "image_url": {"url": "https://example.com/synthetic.png"}}]
+        messages[3]["content"] = [{"type": "provider_opaque", "data": "synthetic"}]
         self.database.commit(messages)
         output = self.engine.compress(messages, force=True)
         self.assertIn(messages[3], output)
