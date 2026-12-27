@@ -2,17 +2,19 @@
 
 ## Unreleased
 
-- Hermes plugin: store exact passages in the checkpoint message itself. They were a separate assistant
+## Hermes Plugin 0.2.7 - 2026-12-27
+
+- Store exact passages in the checkpoint message itself. They were a separate assistant
   message, which Hermes joined to the checkpoint when it loaded the session. Every later compaction then
   failed with `CHECKPOINT_INVALID`. Sessions saved that way work again.
-- Hermes plugin: summarize a long opening exchange. `protect_first_n` used to keep the whole exchange,
+- Summarize a long opening exchange. `protect_first_n` used to keep the whole exchange,
   including all its tool output, for the life of the session. Its user request is still kept exactly.
-- Hermes plugin: summarize older messages that contain images, audio or video, using a digest marker
+- Summarize older messages that contain images, audio or video, using a digest marker
   instead of the media. They used to pin their whole exchange, and their encoded data inflated estimates.
-- Hermes plugin: count the whole checkpoint message when deciding whether to compact again. Only its
+- Count the whole checkpoint message when deciding whether to compact again. Only its
   summary was counted, so a session just over the trigger could be returned unchanged until Hermes
   stopped asking for that turn. Requests within 3% of the trigger are now compacted when Hermes asks.
-- Hermes plugin: let Hermes's background memory and skill review finish when it
+- Let Hermes's background memory and skill review finish when it
   reaches the compaction trigger. The review runs on a detached copy of the session,
   and compaction failed there with `SESSION_UNBOUND`. The plugin now leaves the
   copy's messages unchanged and never reads or writes the parent session. Manual
