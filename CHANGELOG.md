@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Hermes plugin: count the whole checkpoint message when deciding whether to compact again. Only its
+  summary was counted, so a session just over the trigger could be returned unchanged until Hermes
+  stopped asking for that turn. Requests within 3% of the trigger are now compacted when Hermes asks.
+
 ## Hermes Plugin 0.2.6 - 2026-12-27
 
 - Count the earlier reasoning text that Hermes sends back to the model. Automatic

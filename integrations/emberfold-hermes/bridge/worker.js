@@ -35,6 +35,8 @@ const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['pre
     focus: z.string().max(2000).default(''),
     /** Reasoning text Hermes replays, by message ID. It affects token counts only, never sources, summaries or digests. */
     reasoning: z.record(z.string(), z.string()).default({}),
+    /** The current checkpoint message exactly as Hermes sends it. Like reasoning, it affects token counts only. */
+    handoff: z.string().nullable().default(null),
     timeout_ms: z.number().int().min(100).max(600000).default(240000) }).strict();
 const count = async (scope, messages, tools) => z.number().int().nonnegative().nullable().parse(await callback('count', { scope, messages, tools }));
 /** The summary contract sent with every summarizer prompt, converted on first use (only prepare and rebuild use it). */
@@ -110,12 +112,14 @@ function supportedItems(candidate, previous, sources) {
     }
 }
 /**
- * Adds replayed reasoning to rendered messages before they are counted. The core renders messages without their IDs, so
+ * Makes rendered messages match what Hermes sends before they are counted: the full checkpoint message instead of its
+ * summary alone, and replayed reasoning. The core renders messages without their IDs, so
  * equal assistant messages are matched from the end: a checkpoint only ever removes the oldest ones.
  */
-function reasoningReplay(request, reasoning) {
-    if (!request || !Object.keys(reasoning).length)
+function sentMessages(request, reasoning, handoff) {
+    if (!request || !Object.keys(reasoning).length && handoff === null)
         return messages => messages;
+    const summary = handoff !== null && request.checkpoint ? '\n' + canonical(request.checkpoint.summary) : null;
     const texts = new Map();
     for (const { id, ...body } of [...request.history, ...request.current]) {
         if (body.role !== 'assistant')
@@ -125,7 +129,10 @@ function reasoningReplay(request, reasoning) {
     }
     return messages => {
         const used = new Map();
-        return messages.slice().reverse().map(message => {
+        return messages.map((message, index) => 
+        // The core renders the checkpoint directly after the instructions.
+        index === 1 && summary !== null && message.role === 'assistant' && message.content?.endsWith(summary)
+            ? { ...message, content: handoff } : message).reverse().map(message => {
             if (message.role !== 'assistant')
                 return message;
             const key = canonical(message);
@@ -136,18 +143,23 @@ function reasoningReplay(request, reasoning) {
         }).reverse();
     };
 }
+/**
+ * Hermes asks for compaction from its own estimate, and stops asking for the rest of the turn after a few unchanged
+ * results. Within this share of the trigger the two counts agree closely enough to compact instead of declining.
+ */
+const TriggerTolerance = 0.03;
 function compactionWindow(request, preflight, reasoning, replay) {
     const { input_tokens: measured, max_input_tokens: limit } = preflight.tokens;
     const threshold = limit * request.policy.trigger_ratio;
     const summarizerInput = request.policy.summarizer_input_tokens;
-    if (request.force ? preflight.fits && measured <= summarizerInput : measured < threshold)
+    if (request.force ? preflight.fits && measured <= summarizerInput : measured < threshold * (1 - TriggerTolerance))
         return request;
     // Restore headroom for routine compaction. A manual request that already
     // fits can make progress in one summary batch. A hard overflow must fit first.
     const headroom = Math.min(threshold * 0.04, summarizerInput / 4);
     const oneBatch = request.force && preflight.fits;
     const target = oneBatch ? summarizerInput * 0.6 :
-        measured - (preflight.fits ? threshold : limit) + headroom + request.policy.summary_max_tokens;
+        Math.max(0, measured - (preflight.fits ? threshold : limit)) + headroom + request.policy.summary_max_tokens;
     const requestBytes = Buffer.byteLength(canonical([replay(preflight.messages), request.tools]));
     const targetBytes = target * requestBytes / measured;
     const covered = new Set(request.checkpoint?.source_message_ids);
@@ -198,7 +210,12 @@ async function prepare(payload, adapters, receivedSummary, reasoning, replay) {
     if (payload.dry_run)
         return prepareContext(payload, adapters);
     const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
-    const planned = compactionWindow(payload, preflight, reasoning, replay);
+    const { input_tokens: measured, max_input_tokens: maxInput } = preflight.tokens;
+    const threshold = maxInput * payload.policy.trigger_ratio;
+    const window = compactionWindow(payload, preflight, reasoning, replay);
+    // The policy, and so its digest in existing checkpoints, stays as configured.
+    const planned = !payload.force && measured < threshold && measured >= threshold * (1 - TriggerTolerance)
+        ? { ...window, force: true } : window;
     try {
         try {
             return await prepareContext(planned, adapters);
@@ -237,7 +254,7 @@ async function main() {
                 '\nOutput JSON Schema: ' + JSON.stringify(summaryContract()) },
         { role: 'user', content: summaryPrompt(prompt) }
     ];
-    const replay = reasoningReplay(preparation, request.reasoning);
+    const replay = sentMessages(preparation, request.reasoning, request.handoff);
     let estimatedReplay = false;
     /** The core's own estimate cannot see replayed reasoning, so estimate here and label the result below. */
     const countRequest = async (messages, tools) => {
