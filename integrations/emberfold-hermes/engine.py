@@ -326,6 +326,12 @@ class EmberfoldEngine(ContextEngine):
     def _has_store(self):
         return self.persistence is not None or self.database is not None
 
+    @property
+    def _detached(self):
+        """Hermes binds an empty session ID and no store to a fork that must not touch its parent session.
+        An engine that was never bound, or was reset, has no session ID at all."""
+        return self.session_id == "" and not self._has_store
+
     def update_model(self, model, context_length, **kwargs):
         if kwargs.get("api_mode") == "codex_app_server":
             raise EmberfoldError("RUNTIME_UNSUPPORTED: backing context belongs to the external runtime")
@@ -672,6 +678,14 @@ class EmberfoldEngine(ContextEngine):
             self._token_limitations = set()
             outcome = "failed"
             try:
+                if self._detached and not force:
+                    # A checkpoint needs a conversation and its stored originals, and this fork has neither.
+                    # Hermes treats unchanged messages as no progress, so the fork continues while it fits.
+                    self.last_result = {"compacted": False, "limitations": [
+                        "Detached session: messages were left unchanged because no stored originals are available."]}
+                    self.last_error = None
+                    outcome = "unchanged"
+                    return messages
                 if not self.session_id:
                     raise EmberfoldError("SESSION_UNBOUND")
                 active = self._originals(False)
