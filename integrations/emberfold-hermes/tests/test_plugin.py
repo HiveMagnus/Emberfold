@@ -725,6 +725,58 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(protocol.EmberfoldError, "SOURCE_ID_UNAVAILABLE"):
             self.engine.compress(messages, force=True)
 
+    def test_detached_review_fork_continues_unchanged_without_touching_the_parent(self):
+        messages = self.initial()
+        self.database.commit(self.engine.compress(messages, force=True))
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        parent = copy.deepcopy(self.database.active)
+        files = lambda: {path.name: path.read_bytes() for path in engine_module.data_path(self.home).iterdir()}
+        stored = files()
+        self.llm.calls = 0
+        fork = self.engine.clone_for_agent()
+        fork.bind_session_state(self.database, "session-1")
+        # Hermes's background review severs the parent binding with exactly this call.
+        fork.bind_session_state(session_db=None, session_id="")
+        fork.context_length = 16000
+        # The fork replays the parent's checkpoint and adds its own rows, which have no stored identity.
+        review = [*parent, {"role": "user", "content": "Review the conversation."}, {"role": "assistant", "content": "Reviewing."}]
+        before = copy.deepcopy(review)
+        with patch.object(self.database, "get_messages", side_effect=AssertionError("The fork read the parent session")), \
+             patch.object(engine_module, "worker", side_effect=AssertionError("The fork started a compaction")):
+            for pressure in ({"current_tokens": 14000}, {"current_tokens": 16001}, {"bypass_cooldown": True}):
+                with self.subTest(**pressure):
+                    self.assertIs(fork.compress(review, **pressure), review)
+        self.assertEqual(review, before)
+        self.assertEqual(self.llm.calls, 0)
+        self.assertEqual(files(), stored)
+        self.assertEqual(self.database.active, parent)
+        self.assertFalse(fork.last_result["compacted"])
+        self.assertIn("Detached session", fork.last_result["limitations"][0])
+        self.assertIsNone(fork.last_error)
+        self.assertEqual(fork.compression_count, 0)
+
+    def test_unbound_sessions_and_manual_detached_compaction_still_fail(self):
+        messages = self.initial()
+        never_bound = self.engine.clone_for_agent()
+        without_id = self.engine.clone_for_agent()
+        without_id.bind_session_state(session_db=None, session_id=None)
+        store_only = self.engine.clone_for_agent()
+        store_only.bind_session_state(self.database, "")
+        reset = self.engine.clone_for_agent()
+        reset.bind_session_state(session_db=None, session_id="")
+        reset.on_session_reset()
+        for name, engine in {"never bound": never_bound, "no ID": without_id, "store without ID": store_only, "reset": reset}.items():
+            for force in (False, True):
+                with self.subTest(name, force=force), self.assertRaisesRegex(protocol.EmberfoldError, "^SESSION_UNBOUND$"):
+                    engine.compress(messages, force=force)
+        detached = self.engine.clone_for_agent()
+        detached.bind_session_state(session_db=None, session_id="")
+        with self.assertRaisesRegex(protocol.EmberfoldError, "^SESSION_UNBOUND$"):
+            detached.compress(messages, force=True)
+        self.assertEqual(detached.last_error, "SESSION_UNBOUND")
+        detached.bind_session_state(self.database, "session-1")
+        self.assertIsNotNone(engine_module.checkpoint_in(detached.compress(messages, force=True)))
+
     def test_automatic_preflight_preserves_unpersisted_current_request(self):
         messages = self.initial()
         current = {"role": "user", "content": "Current exact request 😀", "api_content": "provider metadata"}

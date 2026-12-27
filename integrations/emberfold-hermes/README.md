@@ -157,6 +157,12 @@ Externally owned `codex_app_server` context is not supported. Before the first
 provider request in a resumed session, compression uses Hermes's saved system
 prompt, complete saved tool definitions, and the configured output reserve.
 
+Hermes runs its background memory and skill review on a detached copy of the
+session, without a session ID or transcript store. Automatic compaction leaves
+that copy unchanged, so the review continues while it fits the model's window.
+Hermes's own review input budget still limits it. Manual compaction without a
+session fails with `SESSION_UNBOUND`.
+
 Hermes retains authoritative originals and controls compression locks, source
 watermarks, cancellation, and commits. Checkpoint envelopes travel in native
 historical handoff messages. Plugin indexes are derived and rebuilt from committed
