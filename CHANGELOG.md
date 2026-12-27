@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Hermes plugin: count the earlier reasoning text that Hermes sends back to the model. Automatic
+## Hermes Plugin 0.2.6 - 2026-12-27
+
+- Count the earlier reasoning text that Hermes sends back to the model. Automatic
   compaction previously left it out, measured long reasoning-heavy sessions as below the trigger,
   and returned them unchanged. Existing checkpoints and settings stay valid.
 
