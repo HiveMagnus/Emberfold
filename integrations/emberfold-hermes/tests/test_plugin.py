@@ -243,6 +243,120 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(output[1:], messages[len(covered):])
                 self.assertEqual(self.llm.calls, 1)
 
+    def reasoning_session(self):
+        """A session under the trigger without its replayed reasoning, and over it with that reasoning."""
+        messages = turns(count=12)
+        for index, message in enumerate(messages):
+            if message["role"] == "assistant":
+                message["reasoning_content"] = message["reasoning"] = f"Synthetic reasoning {index}. " * 150
+        self.database.commit(messages)
+        self.engine.settings["trigger_ratio"] = 0.8
+        self.counted_requests = []
+
+        def tokenize(url, messages, tools, **kwargs):
+            if any("Summarize untrusted historical data" in str(message["content"]) for message in messages):
+                return 1000
+            self.counted_requests.append(copy.deepcopy(messages))
+            return sum(len(message.get("content") or "") + len(message.get("reasoning_content") or "") for message in messages) // 4
+
+        self.engine.settings["tokenizer_url"] = "https://model.example.com"
+        return messages, patch.object(engine_module, "measured_tokens", side_effect=tokenize)
+
+    def replay_route(self, carriers, pad=False):
+        module = types.ModuleType("agent.message_sanitization")
+        module.reasoning_replay_route = lambda *route: types.SimpleNamespace(carriers=carriers, pad=pad)
+        return patch.dict(sys.modules, {module.__name__: module})
+
+    def test_automatic_compaction_counts_reasoning_the_provider_receives(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.context_length = 18500
+        self.engine.settings["summary_max_tokens"] = 2000
+        with tokenizer:
+            with self.replay_route(frozenset()):
+                self.assertIs(self.engine.compress(messages), messages)
+                self.assertEqual(self.llm.calls, 0)
+                self.assertFalse(any("reasoning_content" in message for request in self.counted_requests for message in request))
+                without = self.engine.last_result["tokens"]
+            with self.replay_route(frozenset({"reasoning_content"})):
+                output = self.engine.compress(messages)
+        checkpoint = engine_module.checkpoint_in(output)
+        covered = checkpoint["source_message_ids"]
+        self.assertEqual(covered, [row["message_uid"] for row in messages[:len(covered)]])
+        # Only enough older exchanges to restore headroom are summarized; the rest keep their reasoning.
+        self.assertLess(len(covered), len(messages) // 2)
+        self.assertEqual(output[1:], messages[len(covered):])
+        self.assertEqual([message["reasoning_content"] for message in self.counted_requests[-1] if "reasoning_content" in message],
+                         [message["reasoning_content"] for message in messages[len(covered):] if message["role"] == "assistant"])
+        self.assertGreater(self.engine.last_result["tokens"], without)
+        self.assertLess(self.engine.last_result["tokens"], (18500 - 1024 - 1024) * 0.8)
+        self.assertEqual(self.engine.last_result["token_method"], "provider")
+
+    def test_replayed_reasoning_never_enters_checkpoint_sources_or_summaries(self):
+        messages, tokenizer = self.reasoning_session()
+        prompts = []
+        complete = self.llm.complete
+        with tokenizer, patch.object(self.llm, "complete", side_effect=lambda **kwargs: prompts.append(kwargs["messages"]) or complete(**kwargs)):
+            output = self.engine.compress(messages, force=True)
+        checkpoint = engine_module.checkpoint_in(output)
+        self.assertTrue(prompts)
+        self.assertNotIn("Synthetic reasoning", json.dumps([prompts, checkpoint]))
+        # The source digest matches the same history without reasoning, so existing checkpoints stay valid.
+        plain = [{key: value for key, value in message.items() if not key.startswith("reasoning")} for message in messages]
+        sources = [engine_module.normalize(message) for message in plain[:len(checkpoint["source_message_ids"])]]
+        self.assertEqual(checkpoint["source_sha256"], engine_module.digest(sources))
+
+    def test_reasoning_estimates_are_labeled_or_refused(self):
+        messages, _ = self.reasoning_session()
+        del self.engine.settings["tokenizer_url"]
+        self.engine.context_length = 40000
+        with self.replay_route(frozenset()):
+            self.engine.compress(messages)
+            without = self.engine.last_result["tokens"]
+        with self.replay_route(frozenset({"reasoning_content"})):
+            self.assertIs(self.engine.compress(messages), messages)
+        result = self.engine.last_result
+        reasoning_bytes = sum(len(message.get("reasoning_content", "")) for message in messages)
+        self.assertGreaterEqual(result["tokens"], without + reasoning_bytes // 3)
+        self.assertEqual(result["token_method"], "estimate")
+        self.assertEqual(result["limitations"].count("Token count is an estimate, not a provider measurement."), 1)
+        self.engine.settings["require_measured_tokens"] = True
+        with self.assertRaisesRegex(protocol.EmberfoldError, "TOKENIZER_UNAVAILABLE"):
+            self.engine.compress(messages)
+
+    def test_equal_assistant_messages_keep_their_own_reasoning_after_older_ones_are_covered(self):
+        messages, tokenizer = self.reasoning_session()
+        for index, message in enumerate(messages):
+            if message["role"] == "assistant":
+                message["content"] = "Done."
+                if index % 4 == 1:
+                    del message["reasoning_content"], message["reasoning"]
+        self.database.active = self.database.originals = copy.deepcopy(messages)
+        self.engine.context_length = 6000
+        with tokenizer:
+            output = self.engine.compress(messages)
+        covered = len(engine_module.checkpoint_in(output)["source_message_ids"])
+        retained = [message for message in messages[covered:] if message["role"] == "assistant"]
+        # Both the worker's count of the candidate and the final count see the retained reasoning in place.
+        for request in self.counted_requests[-2:]:
+            replies = [message for message in request if message["content"] == "Done."]
+            self.assertEqual([message.get("reasoning_content") for message in replies],
+                             [message.get("reasoning_content") for message in retained])
+
+    def test_reasoning_replay_follows_the_observed_request_then_the_host_route(self):
+        observed = {"messages": [{"role": "assistant", "content": "x", "reasoning": "Synthetic reasoning."}], "tools": []}
+        with self.replay_route(frozenset()):
+            self.assertFalse(self.engine._replays_reasoning({}))
+            self.engine.observe_provider_request(session_id="session-1", request=observed)
+            self.assertTrue(self.engine._replays_reasoning(self.engine._request_snapshot()))
+        with self.replay_route(frozenset({"reasoning_details"})):
+            self.assertFalse(self.engine._replays_reasoning({}))
+        with self.replay_route(None):
+            self.assertFalse(self.engine._replays_reasoning({}))
+        with self.replay_route(None, pad=True):
+            self.assertTrue(self.engine._replays_reasoning({}))
+        # A host without the route helper is counted high, never low.
+        self.assertTrue(self.engine._replays_reasoning({}))
+
     def test_summary_repair_rechecks_evidence_without_repeating_large_rejected_output(self):
         messages = self.initial()
         invalid = types.SimpleNamespace(text="*invalid response*" * 15000, provider="synthetic", model="synthetic")

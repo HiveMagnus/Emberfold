@@ -31,6 +31,8 @@ async function callback(method: 'summarize' | 'count', params: unknown): Promise
 const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['prepare', 'rebuild', 'validate', 'count', 'digest']),
   payload: z.unknown(), provider: z.string().default('hermes'), model: z.string().default('configured'),
   focus: z.string().max(2000).default(''),
+  /** Reasoning text Hermes replays, by message ID. It affects token counts only, never sources, summaries or digests. */
+  reasoning: z.record(z.string(), z.string()).default({}),
   timeout_ms: z.number().int().min(100).max(600000).default(240000) }).strict();
 const count = async (scope: 'request' | 'summary', messages: ChatMessage[], tools: object[]): Promise<number | null> =>
   z.number().int().nonnegative().nullable().parse(await callback('count', { scope, messages, tools }));
@@ -106,7 +108,34 @@ function supportedItems(candidate: Summary, previous: Summary, sources: Readonly
   }
 }
 
-function compactionWindow(request: PrepareRequest, preflight: PrepareResult): PrepareRequest {
+type CountedMessage = ChatMessage & { reasoning_content?: string };
+/**
+ * Adds replayed reasoning to rendered messages before they are counted. The core renders messages without their IDs, so
+ * equal assistant messages are matched from the end: a checkpoint only ever removes the oldest ones.
+ */
+function reasoningReplay(request: PrepareRequest | null, reasoning: Record<string, string>): (messages: ChatMessage[]) => CountedMessage[] {
+  if (!request || !Object.keys(reasoning).length) return messages => messages;
+  const texts = new Map<string, Array<string | undefined>>();
+  for (const { id, ...body } of [...request.history, ...request.current]) {
+    if (body.role !== 'assistant') continue;
+    const key = canonical(body);
+    texts.set(key, [...texts.get(key) ?? [], reasoning[id]]);
+  }
+  return messages => {
+    const used = new Map<string, number>();
+    return messages.slice().reverse().map(message => {
+      if (message.role !== 'assistant') return message;
+      const key = canonical(message);
+      const position = (used.get(key) ?? 0) + 1;
+      used.set(key, position);
+      const text = texts.get(key)?.at(-position);
+      return text === undefined ? message : { ...message, reasoning_content: text };
+    }).reverse();
+  };
+}
+
+function compactionWindow(request: PrepareRequest, preflight: PrepareResult, reasoning: Record<string, string>,
+  replay: (messages: ChatMessage[]) => CountedMessage[]): PrepareRequest {
   const { input_tokens: measured, max_input_tokens: limit } = preflight.tokens;
   const threshold = limit * request.policy.trigger_ratio;
   const summarizerInput = request.policy.summarizer_input_tokens;
@@ -114,14 +143,18 @@ function compactionWindow(request: PrepareRequest, preflight: PrepareResult): Pr
   // Restore headroom for routine compaction. A manual request that already
   // fits can make progress in one summary batch. A hard overflow must fit first.
   const headroom = Math.min(threshold * 0.04, summarizerInput / 4);
-  const target = request.force && preflight.fits ? summarizerInput * 0.6 :
+  const oneBatch = request.force && preflight.fits;
+  const target = oneBatch ? summarizerInput * 0.6 :
     measured - (preflight.fits ? threshold : limit) + headroom + request.policy.summary_max_tokens;
-  const requestBytes = Buffer.byteLength(canonical([preflight.messages, request.tools]));
+  const requestBytes = Buffer.byteLength(canonical([replay(preflight.messages), request.tools]));
   const targetBytes = target * requestBytes / measured;
   const covered = new Set(request.checkpoint?.source_message_ids);
   const eligible = request.exchanges.filter(exchange => exchange.completed && exchange.message_ids.every(id => !covered.has(id)));
   const candidates = eligible.slice(0, Math.max(0, eligible.length - request.policy.recent_exchanges));
-  const sizeById = new Map(request.history.map(message => [message.id, Buffer.byteLength(canonical(message))]));
+  // Removing an exchange also removes its reasoning from the request. The summarizer
+  // never reads that reasoning, so it does not count toward a single summary batch.
+  const sizeById = new Map(request.history.map(message => [message.id, Buffer.byteLength(canonical(message)) +
+    (oneBatch ? 0 : Buffer.byteLength(reasoning[message.id] ?? ''))]));
   let bytes = 0;
   const defer = new Set<string>();
   for (const exchange of candidates) {
@@ -161,11 +194,12 @@ function summaryPrompt(prompt: string): string {
 }
 
 async function prepare(
-  payload: z.infer<typeof PrepareRequestSchema>, adapters: Adapters, receivedSummary: () => boolean
+  payload: z.infer<typeof PrepareRequestSchema>, adapters: Adapters, receivedSummary: () => boolean,
+  reasoning: Record<string, string>, replay: (messages: ChatMessage[]) => CountedMessage[]
 ): Promise<unknown> {
   if (payload.dry_run) return prepareContext(payload, adapters);
   const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
-  const planned = compactionWindow(payload, preflight);
+  const planned = compactionWindow(payload, preflight, reasoning, replay);
   try {
     try {
       return await prepareContext(planned, adapters);
@@ -200,12 +234,22 @@ async function main(): Promise<void> {
       '\nOutput JSON Schema: ' + JSON.stringify(summaryContract()) },
     { role: 'user', content: summaryPrompt(prompt) }
   ];
+  const replay = reasoningReplay(preparation, request.reasoning);
+  let estimatedReplay = false;
+  /** The core's own estimate cannot see replayed reasoning, so estimate here and label the result below. */
+  const countRequest = async (messages: ChatMessage[], tools: object[]): Promise<number | null> => {
+    const replayed = replay(messages);
+    const measured = await count('request', replayed, tools);
+    if (measured !== null || preparation?.policy.require_measured_tokens || !replayed.some(message => message.reasoning_content)) return measured;
+    estimatedReplay = true;
+    return tokenEstimate([replayed, tools]);
+  };
   const requestCounts = new Map<string, Promise<number | null>>();
   const adapters: Adapters = { signal, countTokens: (messages, tools) => {
     const key = sha256(canonical([messages, tools]));
     const cached = requestCounts.get(key);
     if (cached) return cached;
-    const pending = count('request', messages, tools);
+    const pending = countRequest(messages, tools);
     requestCounts.set(key, pending);
     return pending;
   }, summarizer: {
@@ -252,7 +296,7 @@ async function main(): Promise<void> {
   } };
   let result: unknown;
   switch (request.operation) {
-    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary); break;
+    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay); break;
     case 'rebuild': result = await rebuildCheckpoint(PrepareRequestSchema.parse(request.payload), adapters); break;
     case 'validate': {
       const payload = ValidationRequestSchema.parse(request.payload);
@@ -269,6 +313,11 @@ async function main(): Promise<void> {
     case 'digest': result = sha256(canonical(request.payload)); break;
   }
   if (result && typeof result === 'object' && 'limitations' in result && Array.isArray(result.limitations)) {
+    if (estimatedReplay) {
+      (result as PrepareResult).tokens.method = 'estimate';
+      const label = 'Token count is an estimate, not a provider measurement.';
+      if (!result.limitations.includes(label)) result.limitations.push(label);
+    }
     if (omittedSummaryItems)
       result.limitations.push('Fitted valid summary items to the checkpoint budget while keeping their source references and relationships intact.');
     if (repairedSummaryItems)
