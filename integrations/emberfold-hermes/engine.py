@@ -397,7 +397,11 @@ class EmberfoldEngine(ContextEngine):
         self.awaiting_real_usage_after_compression = False
 
     def update_from_response(self, usage):
-        self.last_prompt_tokens = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
+        # Hermes's input_tokens leaves out cached tokens, and all of them are in the context window.
+        prompt = usage.get("prompt_tokens")
+        if prompt is None:
+            prompt = sum(int(usage.get(key) or 0) for key in ("input_tokens", "cache_read_tokens", "cache_write_tokens"))
+        self.last_prompt_tokens = int(prompt or 0)
         self.last_completion_tokens = int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0)
         self.last_total_tokens = int(usage.get("total_tokens", self.last_prompt_tokens + self.last_completion_tokens) or 0)
         self.awaiting_real_usage_after_compression = False

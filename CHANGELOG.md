@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Hermes plugin: report the whole prompt as the context in use. Only its uncached part was
+  counted, so `/context` and the context gauge showed a few hundred tokens for a nearly full session and
+  changed with every cache hit. Hermes's size check before a turn uses the same value.
+
 ## Hermes Plugin 0.2.7 - 2026-12-27
 
 - Store exact passages in the checkpoint message itself. They were a separate assistant
