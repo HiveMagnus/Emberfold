@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Hermes plugin: count the whole checkpoint message when deciding whether to compact again. Only its
+  summary was counted, so a session just over the trigger could be returned unchanged until Hermes
+  stopped asking for that turn. Requests within 3% of the trigger are now compacted when Hermes asks.
 - Hermes plugin: let Hermes's background memory and skill review finish when it
   reaches the compaction trigger. The review runs on a detached copy of the session,
   and compaction failed there with `SESSION_UNBOUND`. The plugin now leaves the

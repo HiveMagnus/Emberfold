@@ -540,7 +540,7 @@ class EmberfoldEngine(ContextEngine):
         return {"text": text, "provider": "hermes:" + (getattr(result, "provider", None) or route["provider"]),
                 "model": getattr(result, "model", None) or route["model"]}
 
-    def _run(self, operation, payload, *, reasoning=None):
+    def _run(self, operation, payload, *, reasoning=None, handoff=None):
         route = auxiliary_route(self.config)
         now = time.monotonic()
         deadline = _deadline.get() or now + self.settings["timeout_seconds"]
@@ -548,7 +548,7 @@ class EmberfoldEngine(ContextEngine):
             raise EmberfoldError("COMPACTION_TIMEOUT")
         token = _deadline.set(deadline)
         try:
-            return worker(operation, payload, self._callback, reasoning=reasoning, provider="hermes:" + route["provider"], model=route["model"],
+            return worker(operation, payload, self._callback, reasoning=reasoning, handoff=handoff, provider="hermes:" + route["provider"], model=route["model"],
                           timeout=deadline - now, focus=getattr(self, "_focus_topic", ""), cancelled=lambda: bool(
                               callable(check := getattr(self, "_compression_cancelled_check", None)) and check()))
         finally:
@@ -705,7 +705,10 @@ class EmberfoldEngine(ContextEngine):
                 if intent and (intent.get("expected_head") != before_head or intent.get("settings_sha256") != digest(self.settings)):
                     raise EmberfoldError("REBUILD_STALE: inspect the current head and queue a new rebuild")
                 self._focus_topic = str(focus_topic or "")[:2000]
-                result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning)
+                # The stored handoff also carries source IDs and digests, so it is larger than the summary the core renders.
+                sent = next((message["content"] for message in messages if request["checkpoint"] and message.get("role") == "assistant"
+                             and str(message.get("content") or "").startswith(WARNING + MARKER)), None)
+                result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning, handoff=sent)
                 candidate = result["candidate_checkpoint"]
                 if not candidate:
                     self.last_result = {"compacted": False, "tokens": result["tokens"]["input_tokens"],

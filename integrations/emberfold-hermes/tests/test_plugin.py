@@ -291,6 +291,46 @@ class EngineTests(unittest.TestCase):
         self.assertLess(self.engine.last_result["tokens"], (18500 - 1024 - 1024) * 0.8)
         self.assertEqual(self.engine.last_result["token_method"], "provider")
 
+    def test_later_compaction_counts_the_whole_checkpoint_message(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.settings["summary_max_tokens"] = 2000
+        with tokenizer:
+            self.engine.context_length = 18500
+            output = self.engine.compress(messages)
+            self.database.commit(output)
+            self.engine.on_session_start("session-1", boundary_reason="compression")
+            sent = self.engine.last_result["tokens"]
+            handoff = output[0]["content"]
+            self.assertIn(engine_module.MARKER, handoff)
+            # The provider receives the same rows, so an unchanged session measures the same, checkpoint record included.
+            self.counted_requests.clear()
+            active = copy.deepcopy(self.database.active)
+            self.assertIs(self.engine.compress(active), active)
+            self.assertEqual(self.counted_requests[0][1]["content"], handoff)
+            self.assertEqual(self.engine.last_result["tokens"], sent)
+            self.engine.context_length = int(sent / 0.8) + 1024 + self.engine.settings["safety_tokens"]
+            again = self.engine.compress(active)
+        self.assertEqual(engine_module.checkpoint_in(again)["generation"], 2)
+
+    def test_automatic_compaction_accepts_a_request_just_under_the_trigger(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.settings["summary_max_tokens"] = 2000
+        reserved = 1024 + self.engine.settings["safety_tokens"]
+        with tokenizer:
+            self.engine.context_length = 40000
+            self.assertIs(self.engine.compress(messages), messages)
+            measured = self.engine.last_result["tokens"]
+            self.engine.context_length = int(measured / 0.95 / 0.8) + reserved
+            self.assertIs(self.engine.compress(messages), messages)
+            self.assertEqual(self.llm.calls, 0)
+            self.engine.context_length = int(measured / 0.98 / 0.8) + reserved
+            output = self.engine.compress(messages)
+        checkpoint = engine_module.checkpoint_in(output)
+        self.assertLess(self.engine.last_result["tokens"], measured)
+        self.assertLess(len(checkpoint["source_message_ids"]), len(messages) // 2)
+        policy = self.engine._policy()
+        self.assertEqual(checkpoint["policy_sha256"], self.engine._run("digest", policy))
+
     def test_replayed_reasoning_never_enters_checkpoint_sources_or_summaries(self):
         messages, tokenizer = self.reasoning_session()
         prompts = []
