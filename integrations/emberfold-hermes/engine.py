@@ -229,22 +229,48 @@ def as_sent(message, replays_reasoning):
     return body if text is None else {**body, "reasoning_content": text}
 
 
+def passages(checkpoint):
+    """The exact passages that follow a checkpoint, as readable text."""
+    spans = checkpoint.get("protected") or []
+    return WARNING + "Protected exact passages:\n" + "\n".join(span["text"] for span in spans) if spans else ""
+
+
+def split_handoff(content):
+    """Return the checkpoint record and its envelope, without the exact passages that follow it.
+    Hermes joins adjacent assistant messages, so nothing else may be added after the record."""
+    start = len(WARNING + MARKER)
+    envelope, end = json.JSONDecoder().raw_decode(content[start:])
+    tail = content[start + end:].strip()
+    if tail and tail != passages(envelope["checkpoint"]).strip():
+        raise ValueError()
+    return content[:start + end], envelope
+
+
 def handoff_in(messages):
     found = []
     for message in messages:
         content = message.get("content")
         if message.get("_compressed_summary") and isinstance(content, str) and content.startswith(WARNING + MARKER):
             try:
-                envelope = json.loads(content[len(WARNING + MARKER):])
+                _record, envelope = split_handoff(content)
                 if (set(envelope) != {"version", "checkpoint", "adapter_policy_sha256", "rebuild_from"}
                         or envelope["version"] != 1 or not isinstance(envelope["checkpoint"], dict)):
                     raise ValueError()
                 found.append(envelope)
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError, AttributeError):
                 raise EmberfoldError("CHECKPOINT_INVALID: malformed handoff") from None
     if len(found) > 1:
         raise EmberfoldError("CHECKPOINT_INVALID: multiple active handoffs")
     return found[0] if found else None
+
+
+def same_record(stored, sent):
+    """Whether two messages hold one checkpoint record, with or without its exact passages."""
+    try:
+        return all(isinstance(text, str) and text.startswith(WARNING + MARKER) for text in (stored, sent)) and \
+            split_handoff(stored)[0] == split_handoff(sent)[0]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
 
 
 def checkpoint_in(messages):
@@ -645,7 +671,8 @@ class EmberfoldEngine(ContextEngine):
         messages = copy.deepcopy(messages)
         for message in messages:
             source = committed.get(message.get("message_uid"))
-            if source and source.get("content") == message.get("content"):
+            if source and (source.get("content") == message.get("content") or
+                           same_record(source.get("content"), message.get("content"))):
                 message["_compressed_summary"] = True
         handoff = handoff_in(messages)
         checkpoint = handoff["checkpoint"] if handoff else None
@@ -657,6 +684,10 @@ class EmberfoldEngine(ContextEngine):
             raise EmberfoldError("POLICY_CHANGED: rebuild explicitly from originals")
         live = [message for message in messages if message["role"] != "system" and
                 not (message.get("_compressed_summary") and str(message.get("content", "")).startswith(WARNING + MARKER))]
+        # Plugin commit 11417ef and earlier stored the passages as a separate message. They come from the checkpoint, not the conversation.
+        separate = passages(checkpoint).strip() if checkpoint else ""
+        if separate and live and live[0]["role"] == "assistant" and str(live[0].get("content") or "").strip() == separate:
+            live = live[1:]
         if not live:
             raise EmberfoldError("CURRENT_REQUEST_MISSING")
         current_start = max((index for index, message in enumerate(live) if message["role"] == "user"), default=0)
@@ -686,7 +717,8 @@ class EmberfoldEngine(ContextEngine):
         protected_ids = set()
         for group in groups:
             # Keep a short opening exchange whole. A long one is summarized, with its request kept as an exact passage.
-            if {message["id"] for message in group} <= opening_ids:
+            # Hermes would join a retained leading assistant message to the checkpoint.
+            if group[0]["role"] == "user" and {message["id"] for message in group} <= opening_ids:
                 protected_ids.update(message["id"] for message in group)
         protected_ids.update(message_id(message) for message in live[-self.protect_last_n:] if self.protect_last_n)
         protected_ids.update(message_id(message) for message in live if message.get("_compressed_summary") or (
@@ -757,7 +789,8 @@ class EmberfoldEngine(ContextEngine):
                     raise EmberfoldError("REBUILD_STALE: inspect the current head and queue a new rebuild")
                 self._focus_topic = str(focus_topic or "")[:2000]
                 # The stored handoff also carries source IDs and digests, so it is larger than the summary the core renders.
-                sent = next((message["content"] for message in messages if request["checkpoint"] and message.get("role") == "assistant"
+                # The core renders the exact passages itself.
+                sent = next((split_handoff(message["content"])[0] for message in messages if request["checkpoint"] and message.get("role") == "assistant"
                              and str(message.get("content") or "").startswith(WARNING + MARKER)), None)
                 result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning, handoff=sent)
                 candidate = result["candidate_checkpoint"]
@@ -771,13 +804,12 @@ class EmberfoldEngine(ContextEngine):
                 if set(candidate["source_message_ids"]) & set(pending):
                     raise EmberfoldError("CURRENT_REQUEST_SUMMARIZED: pending messages cannot become historical sources")
                 retained = set(message["id"] for message in [*request["history"], *request["current"]]) - set(candidate["source_message_ids"])
-                handoff = {"role": "assistant", "content": WARNING + MARKER + canonical({"version": 1, "checkpoint": candidate,
-                           "adapter_policy_sha256": digest(self.settings), "rebuild_from": before_head if intent else None}),
+                record = WARNING + MARKER + canonical({"version": 1, "checkpoint": candidate,
+                         "adapter_policy_sha256": digest(self.settings), "rebuild_from": before_head if intent else None})
+                # One message: Hermes joins adjacent assistant messages when it loads a session.
+                handoff = {"role": "assistant", "content": "\n".join(filter(None, [record, passages(candidate).strip()])),
                            "_compressed_summary": True, "_compressed_summary_has_user_turn": True}
                 output = [copy.deepcopy(message) for message in messages if message["role"] == "system"] + [handoff]
-                if candidate["protected"]:
-                    output.append({"role": "assistant", "content": WARNING + "Protected exact passages:\n" +
-                                   "\n".join(span["text"] for span in candidate["protected"])})
                 output.extend(copy.deepcopy(pending.get(message_id(message), message)) for message in live if message_id(message) in retained)
                 rendered = [as_sent(message, bool(reasoning)) for message in output]
                 if not any(message["role"] == "system" for message in rendered) and request["instructions"]:

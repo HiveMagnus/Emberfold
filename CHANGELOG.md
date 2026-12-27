@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Hermes plugin: store exact passages in the checkpoint message itself. They were a separate assistant
+  message, which Hermes joined to the checkpoint when it loaded the session. Every later compaction then
+  failed with `CHECKPOINT_INVALID`. Sessions saved that way work again.
 - Hermes plugin: summarize a long opening exchange. `protect_first_n` used to keep the whole exchange,
   including all its tool output, for the life of the session. Its user request is still kept exactly.
 - Hermes plugin: summarize older messages that contain images, audio or video, using a digest marker

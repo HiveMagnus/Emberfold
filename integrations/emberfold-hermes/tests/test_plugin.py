@@ -680,7 +680,7 @@ class EngineTests(unittest.TestCase):
         self.assertIn("open-result-0", checkpoint["source_message_ids"])
         self.assertFalse(any(str(message.get("message_uid")).startswith("open-") for message in output))
         self.assertEqual([span["text"] for span in checkpoint["protected"]], [messages[0]["content"]])
-        self.assertIn(messages[0]["content"], output[1]["content"])
+        self.assertIn(messages[0]["content"], output[0]["content"].split("Protected exact passages:\n")[1])
         self.assertFalse(list(engine_module.data_path(self.home).glob("*.protected.json")))
         # The pin belongs to the start of the conversation. Later passes neither drop it nor pin what follows the checkpoint.
         self.database.commit(output)
@@ -692,6 +692,79 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(again["protected"], checkpoint["protected"])
         recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["open-result-0"]}))
         self.assertEqual(recalled["messages"][0]["content"], messages[2]["content"])
+
+    @staticmethod
+    def hermes_joined(messages):
+        """Hermes joins adjacent assistant messages when it loads a session (session_rules.turns)."""
+        joined = []
+        for message in copy.deepcopy(messages):
+            if joined and joined[-1]["role"] == message["role"] == "assistant":
+                previous = joined[-1]
+                previous["content"] = "\n".join(part for part in ((previous.get("content") or "").strip(), (message.get("content") or "").strip()) if part)
+                if message.get("tool_calls"):
+                    previous["tool_calls"] = [*(previous.get("tool_calls") or []), *message["tool_calls"]]
+            else:
+                joined.append(message)
+        return joined
+
+    def test_checkpoint_with_exact_passages_survives_a_hermes_reload(self):
+        messages = self.tool_heavy_opening()
+        messages[0]["content"] += "\n\n"
+        self.database.commit(messages)
+        self.engine.protect_first_n = 3
+        output = self.engine.compress(messages, force=True)
+        checkpoint = engine_module.checkpoint_in(output)
+        self.assertTrue(checkpoint["protected"])
+        # One checkpoint message, followed by a user message, leaves Hermes nothing to join.
+        self.assertEqual(self.hermes_joined(output), output)
+        self.assertEqual(output[1]["role"], "user")
+        self.assertTrue(output[0]["content"].endswith("Protected exact passages:\n" + messages[0]["content"].strip()))
+        self.database.commit(output)
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        for generation in (2, 3):
+            grown = [*self.hermes_joined(self.database.active), *turns(20 * generation, 4)]
+            self.database.commit(grown)
+            again = self.engine.compress(copy.deepcopy(grown), force=True)
+            self.assertEqual(engine_module.checkpoint_in(again)["generation"], generation)
+            self.assertEqual(engine_module.checkpoint_in(again)["protected"], checkpoint["protected"])
+            self.assertEqual(sum(engine_module.WARNING in str(message.get("content")) for message in again), 1)
+            self.database.commit(again)
+            self.engine.on_session_start("session-1", boundary_reason="compression")
+
+    def test_session_stored_with_a_separate_passages_message_recovers(self):
+        messages = self.tool_heavy_opening()
+        self.database.commit(messages)
+        self.engine.protect_first_n = 3
+        output = self.engine.compress(messages, force=True)
+        record, envelope = engine_module.split_handoff(output[0]["content"])
+        self.assertEqual(envelope["checkpoint"], engine_module.checkpoint_in(output))
+        # Plugin commit 11417ef stored the passages in their own assistant message.
+        separate = {"role": "assistant", "message_uid": "passages", "content": engine_module.passages(envelope["checkpoint"])}
+        stored = [{**output[0], "content": record}, separate, *output[1:], *turns(20, 4)]
+        self.database.commit(stored)
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        for name, active in {"joined by Hermes": self.hermes_joined(self.database.active), "not joined": copy.deepcopy(self.database.active)}.items():
+            with self.subTest(name):
+                self.engine.on_session_start("session-1", boundary_reason="compression")
+                again = self.engine.compress(copy.deepcopy(active), force=True)
+                checkpoint = engine_module.checkpoint_in(again)
+                self.assertEqual(checkpoint["generation"], 2)
+                self.assertNotIn("passages", checkpoint["source_message_ids"])
+                self.assertFalse(any(message.get("message_uid") == "passages" for message in again))
+                self.assertEqual(self.hermes_joined(again), again)
+        # Any other text after the record is still rejected.
+        joined = self.hermes_joined(self.database.active)
+        joined[0]["content"] += "\nUnexpected text."
+        with self.assertRaisesRegex(protocol.EmberfoldError, "CHECKPOINT_INVALID: malformed handoff"):
+            self.engine.compress(joined, force=True)
+
+    def test_leading_assistant_message_is_not_retained_next_to_the_checkpoint(self):
+        messages = [{"role": "assistant", "message_uid": "greeting", "content": "Scheduled greeting."}, *turns()]
+        self.database.commit(messages)
+        self.engine.protect_first_n = 3
+        output = self.engine.compress(messages, force=True)
+        self.assertIn("greeting", engine_module.checkpoint_in(output)["source_message_ids"])
+        self.assertEqual(self.hermes_joined(output), output)
 
     def test_short_opening_exchange_stays_whole(self):
         messages = self.initial()[1:]
