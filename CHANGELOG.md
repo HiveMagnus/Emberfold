@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Hermes plugin: let Hermes's background memory and skill review finish when it
+  reaches the compaction trigger. The review runs on a detached copy of the session,
+  and compaction failed there with `SESSION_UNBOUND`. The plugin now leaves the
+  copy's messages unchanged and never reads or writes the parent session. Manual
+  compaction without a session still fails with that error.
+
 ## Hermes Plugin 0.2.6 - 2026-12-27
 
 - Count the earlier reasoning text that Hermes sends back to the model. Automatic
