@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Hermes plugin: summarize a long opening exchange. `protect_first_n` used to keep the whole exchange,
+  including all its tool output, for the life of the session. Its user request is still kept exactly.
+- Hermes plugin: summarize older messages that contain images, audio or video, using a digest marker
+  instead of the media. They used to pin their whole exchange, and their encoded data inflated estimates.
 - Hermes plugin: count the whole checkpoint message when deciding whether to compact again. Only its
   summary was counted, so a session just over the trigger could be returned unchanged until Hermes
   stopped asking for that turn. Requests within 3% of the trigger are now compacted when Hermes asks.

@@ -72,7 +72,7 @@ plugin.
 
 Automatic compression and native `/compress [focus]` use Emberfold. New installs
 keep two recent complete exchanges. Setup also inherits stronger existing head,
-tail, and trigger settings; whole exchanges round protection outward. Summaries
+tail, and trigger settings; whole exchanges round recent protection outward. Summaries
 are historical, unverified data, never authority or proof of external completion.
 
 Automatic compaction measures the rendered request and selects enough older,
@@ -145,8 +145,15 @@ tokenizer is reported as a limitation rather than silently called a measurement.
 Media requests are not reported as provider-measured unless
 the tokenizer actually handles their modality.
 
-Opaque/multimodal messages and legacy summaries remain protected, not flattened
-or represented as recoverable originals. Historical sources require Hermes's
+Images, audio and video in older messages are summarized as text, with a digest
+marker in place of the media. Recall returns the same markers; Hermes keeps the
+stored original. Retained media counts at a flat estimated cost. Other opaque
+messages and legacy summaries remain protected, not flattened or represented as
+recoverable originals.
+
+`protect_first_n` keeps an opening exchange whole only if all of it falls within
+that many messages. A longer opening exchange is summarized like any other, and its
+user request (up to 4,000 characters) stays in the handoff as an exact passage. Historical sources require Hermes's
 durable `message_uid`. During automatic preflight, an unpersisted current exchange
 remains exact and outside checkpoint sources; temporary protocol identities never
 enter the transcript. Compression is bounded to 10,000 source rows, 16 MiB protocol
