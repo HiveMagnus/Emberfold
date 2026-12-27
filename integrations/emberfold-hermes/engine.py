@@ -189,6 +189,22 @@ def standard(message):
     return body
 
 
+def reasoning_text(message):
+    """The reasoning Hermes can replay with an assistant message, using Hermes's own field order."""
+    if message.get("role") == "assistant":
+        for key in ("reasoning_content", "reasoning"):
+            if isinstance(message.get(key), str) and message[key].strip():
+                return message[key]
+    return None
+
+
+def as_sent(message, replays_reasoning):
+    """A message as the provider receives it. Only token counts use this form; checkpoint sources never do."""
+    body = standard(message)
+    text = reasoning_text(message) if replays_reasoning else None
+    return body if text is None else {**body, "reasoning_content": text}
+
+
 def handoff_in(messages):
     found = []
     for message in messages:
@@ -289,6 +305,7 @@ class EmberfoldEngine(ContextEngine):
         self.model = "configured"
         self.provider = "hermes"
         self.base_url = ""
+        self.api_mode = None
         self.last_result = None
         self.last_error = None
         self._token_limitations = set()
@@ -315,6 +332,7 @@ class EmberfoldEngine(ContextEngine):
         self.model = model
         self.provider = kwargs.get("provider") or "hermes"
         self.base_url = kwargs.get("base_url") or ""
+        self.api_mode = kwargs.get("api_mode") or None
         super().update_model(model, int(context_length), **kwargs)
         available = self.context_length - self.settings["output_reserve_tokens"] - self.settings["safety_tokens"]
         self.threshold_tokens = max(1, int(available * self.threshold_percent))
@@ -355,7 +373,8 @@ class EmberfoldEngine(ContextEngine):
             if message.get("role") == "system" and isinstance(message.get("content"), str))
         with _request_lock:
             _requests[(str(self.home), session_id)] = {"raw": True, "tools": copy.deepcopy(tools),
-                "max_tokens": request.get("max_completion_tokens") or request.get("max_tokens"), "system_prompt": system}
+                "max_tokens": request.get("max_completion_tokens") or request.get("max_tokens"), "system_prompt": system,
+                "reasoning": any(reasoning_text(message) for message in request.get("messages") or [] if isinstance(message, dict))}
             while len(_requests) > 512:
                 _requests.pop(next(iter(_requests)))
         return None
@@ -515,7 +534,7 @@ class EmberfoldEngine(ContextEngine):
         return {"text": text, "provider": "hermes:" + (getattr(result, "provider", None) or route["provider"]),
                 "model": getattr(result, "model", None) or route["model"]}
 
-    def _run(self, operation, payload):
+    def _run(self, operation, payload, *, reasoning=None):
         route = auxiliary_route(self.config)
         now = time.monotonic()
         deadline = _deadline.get() or now + self.settings["timeout_seconds"]
@@ -523,7 +542,7 @@ class EmberfoldEngine(ContextEngine):
             raise EmberfoldError("COMPACTION_TIMEOUT")
         token = _deadline.set(deadline)
         try:
-            return worker(operation, payload, self._callback, provider="hermes:" + route["provider"], model=route["model"],
+            return worker(operation, payload, self._callback, reasoning=reasoning, provider="hermes:" + route["provider"], model=route["model"],
                           timeout=deadline - now, focus=getattr(self, "_focus_topic", ""), cancelled=lambda: bool(
                               callable(check := getattr(self, "_compression_cancelled_check", None)) and check()))
         finally:
@@ -562,6 +581,18 @@ class EmberfoldEngine(ContextEngine):
             raise EmberfoldError("REQUEST_TOOLS_UNOBSERVED: no provider request or saved tool definitions for this session")
         self._token_limitations.add("Preflight used the session's saved prompt and tool definitions before a provider request was observed.")
         return {"tools": tools, "system_prompt": session.get("system_prompt")}
+
+    def _replays_reasoning(self, snapshot):
+        """Whether Hermes sends earlier reasoning text back to the current model."""
+        if snapshot.get("reasoning"):
+            return True
+        try:
+            from agent.message_sanitization import reasoning_replay_route
+            route = reasoning_replay_route(self.api_mode, self.provider, self.model, self.base_url)
+            return route.pad if route.carriers is None else bool(route.carriers & {"reasoning_content", "reasoning"})
+        except (ImportError, AttributeError, TypeError):
+            # This host cannot say. Counting too much compacts early; counting too little never compacts.
+            return True
 
     def _prepare(self, messages, force, rebuild=False, *, active=None):
         if not self.namespace:
@@ -627,7 +658,10 @@ class EmberfoldEngine(ContextEngine):
                    "checkpoint": checkpoint, "protected": protections, "policy": policy,
                    "budget": {"context_tokens": self.context_length, "output_reserve_tokens": output_reserve,
                               "safety_tokens": self.settings["safety_tokens"]}, "force": force}
-        return request, live, tools, pending
+        replays_reasoning = self._replays_reasoning(snapshot)
+        reasoning = {message_id(message): text for message in live
+                     if replays_reasoning and (text := reasoning_text(message)) is not None}
+        return request, live, tools, pending, reasoning
 
     def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context="", bypass_cooldown=False, **kwargs):
         with self._lock:
@@ -651,13 +685,13 @@ class EmberfoldEngine(ContextEngine):
                 host_overflow = type(current_tokens) is int and self.context_length > 0 and current_tokens > self.context_length
                 if host_overflow:
                     self._token_limitations.add("Hermes's hard context guard required an additional compaction pass.")
-                request, live, tools, pending = self._prepare(
+                request, live, tools, pending, reasoning = self._prepare(
                     messages, force or bypass_cooldown or host_overflow, rebuild=bool(intent), active=active)
                 before_head = request["checkpoint"] and request["checkpoint"]["id"]
                 if intent and (intent.get("expected_head") != before_head or intent.get("settings_sha256") != digest(self.settings)):
                     raise EmberfoldError("REBUILD_STALE: inspect the current head and queue a new rebuild")
                 self._focus_topic = str(focus_topic or "")[:2000]
-                result = self._run("rebuild" if intent else "prepare", request)
+                result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning)
                 candidate = result["candidate_checkpoint"]
                 if not candidate:
                     self.last_result = {"compacted": False, "tokens": result["tokens"]["input_tokens"],
@@ -677,7 +711,7 @@ class EmberfoldEngine(ContextEngine):
                     output.append({"role": "assistant", "content": WARNING + "Protected exact passages:\n" +
                                    "\n".join(span["text"] for span in candidate["protected"])})
                 output.extend(copy.deepcopy(pending.get(message_id(message), message)) for message in live if message_id(message) in retained)
-                rendered = [standard(message) for message in output]
+                rendered = [as_sent(message, bool(reasoning)) for message in output]
                 if not any(message["role"] == "system" for message in rendered) and request["instructions"]:
                     rendered.insert(0, {"role": "system", "content": request["instructions"]})
                 counted = self._run("count", {"messages": rendered, "tools": tools})

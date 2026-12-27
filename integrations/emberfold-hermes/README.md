@@ -133,6 +133,10 @@ the model server the requests already go to (same scheme, host and port); a
 plain-HTTP tokenizer on another host is not called and counts are labeled estimates. Setup probes a configured
 compatible endpoint with synthetic text. Complete rendered prompts include tool
 schemas, checkpoint envelopes, retained content, and output/safety reserves.
+Counts include the earlier reasoning text that Hermes sends back to the model.
+That text affects token counts only. It is not summarized, stored in a checkpoint,
+or part of a source digest. The plugin asks Hermes whether the current model route
+receives it, and counts it when Hermes cannot say.
 The plugin observes complete provider kwargs through read-only middleware; it
 does not count redacted/truncated observer-hook projections or modify requests.
 Other routes use explicitly labeled estimates; `require_measured_tokens: true`
