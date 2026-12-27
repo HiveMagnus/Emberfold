@@ -208,7 +208,7 @@ function summaryPrompt(prompt, earlier) {
     }));
     const detail = /^INVALID_SUMMARY: (absent source reference|existing item identity was changed|absent relationship target|duplicate item ID|cyclic relationship|checkpoint exceeds summary budget)$/.exec(validation_error ?? '')?.[0];
     return JSON.stringify({ ...batch, excerpts: evidence,
-        ...(evidence.some(excerpt => earlier.has(excerpt.message_id)) ? { chronology: 'Excerpts marked older_than_previous come from before the previous items. They never correct, supersede or reopen a previous item.' } : {}),
+        ...(evidence.some(excerpt => earlier.has(excerpt.message_id)) ? { chronology: 'Excerpts marked older_than_previous come from before the previous items. They never correct, supersede or reopen a previous item. Later messages may already have settled anything they leave open, so do not record their requests, questions or pending work as open items.' } : {}),
         ...(validation_error ? { validation_error: detail ?? 'The response failed summary validation.' } : {}) });
 }
 async function prepare(payload, adapters, receivedSummary, reasoning, replay) {

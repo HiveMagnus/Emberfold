@@ -739,6 +739,7 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(marked["opening"] and marked["open-result-0"])
         self.assertFalse(any(older for identity, older in marked.items() if not identity.startswith("open")))
         self.assertIn("never correct, supersede or reopen", prompts[0]["chronology"])
+        self.assertIn("do not record their requests, questions or pending work as open items", prompts[0]["chronology"])
 
     def test_old_media_is_summarized_as_text_and_retained_media_has_a_flat_cost(self):
         data = "data:image/png;base64," + "iVBORw0KGgo" * 20000
