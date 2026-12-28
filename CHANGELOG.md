@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Hermes plugin: report the whole prompt as the context in use. Only its uncached part was
+## Hermes Plugin 0.2.8 - 2026-12-27
+
+- Report the whole prompt as the context in use. Only its uncached part was
   counted, so `/context` and the context gauge showed a few hundred tokens for a nearly full session and
   changed with every cache hit. Hermes's size check before a turn uses the same value.
 
