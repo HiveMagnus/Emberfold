@@ -35,7 +35,7 @@ def node_path():
     return binary
 
 
-def worker(operation, payload, callback, *, provider="hermes", model="configured", timeout=240, cancelled=None, focus="", reasoning=None, handoff=None):
+def worker(operation, payload, callback, *, provider="hermes", model="configured", timeout=240, cancelled=None, focus="", reasoning=None, handoff=None, plan=None):
     deadline = time.monotonic() + timeout
     child = subprocess.Popen(
         [node_path(), str(ROOT / "bridge/worker.js")], cwd=ROOT,
@@ -57,7 +57,7 @@ def worker(operation, payload, callback, *, provider="hermes", model="configured
     try:
         send({"version": 1, "operation": operation, "payload": payload,
               "provider": provider, "model": model, "timeout_ms": int(timeout * 1000), "focus": focus,
-              "reasoning": reasoning or {}, "handoff": handoff})
+              "reasoning": reasoning or {}, "handoff": handoff, **(plan or {})})
         expected_id = 1
         while (remaining := deadline - time.monotonic()) > 0:
             if cancelled and cancelled():

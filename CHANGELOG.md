@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Hermes plugin: compact a long turn while it is still running. Only finished exchanges could be summarized,
+  so one turn with many tool calls could fill the window. Its finished steps are now summarized when older
+  exchanges are not enough. The request and the newest steps stay exact.
+- Hermes plugin: report progress to Hermes. Hermes allows three automatic passes per turn and gives them back after
+  a pass that made progress. The plugin never reported any, so the fourth compaction in a turn was refused
+  with `attempts_exhausted:3`.
+- Hermes plugin: after an unchanged pass, wait for the request to grow before trying again. A summarizer that
+  fails or times out no longer ends a turn that still fits.
+
 ## Hermes Plugin 0.2.8 - 2026-12-27
 
 - Report the whole prompt as the context in use. Only its uncached part was
