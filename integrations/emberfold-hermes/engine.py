@@ -3,6 +3,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -824,7 +825,15 @@ class EmberfoldEngine(ContextEngine):
         replays_reasoning = self._replays_reasoning(snapshot)
         reasoning = {message_id(message): text for message in live
                      if replays_reasoning and (text := reasoning_text(message)) is not None}
-        return request, live, tools, pending, reasoning, {"groups": partial, "split": split, "final_pass": self._unchanged_passes >= 2}
+        # Hermes may prune tool results or project different text for the model. The stored
+        # originals still own source digests and excerpts. Only the token counter sees these changes.
+        projection = {}
+        for message, source in zip(live, normalized):
+            sent = as_sent(message, False)
+            if isinstance(sent["content"], (str, type(None))) and sent != {k: v for k, v in source.items() if k != "id"}:
+                projection[source["id"]] = sent
+        return request, live, tools, pending, reasoning, {"groups": partial, "split": split,
+                                                        "projection": projection, "final_pass": self._unchanged_passes >= 2}
 
     def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context="", bypass_cooldown=False, **kwargs):
         with self._lock:
@@ -1012,9 +1021,13 @@ def read_time(home=None):
     """Total time spent compacting, over all sessions and for the latest ones. It holds counts and durations, never content."""
     try:
         totals = json.loads((data_path(home) / "compaction-time.json").read_text())
-        if isinstance(totals, dict) and totals.get("version") == 1 and isinstance(totals.get("all"), dict) and isinstance(totals.get("sessions"), dict):
-            return totals
-    except (OSError, ValueError):
+        # A malformed diagnostics file must never break a turn in compress()'s finally block.
+        if isinstance(totals, dict) and totals.get("version") == 1 and isinstance(totals.get("sessions"), dict):
+            entries = [totals.get("all"), *totals["sessions"].values()]
+            if all(isinstance(entry, dict) and all(type(value) in (int, float) and math.isfinite(value)
+                                                   for value in entry.values()) for entry in entries):
+                return totals
+    except (OSError, ValueError, OverflowError):
         pass
     return {"version": 1, "since": time.time(), "all": {}, "sessions": {}}
 

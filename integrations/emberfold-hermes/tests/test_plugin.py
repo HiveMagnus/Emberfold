@@ -860,6 +860,7 @@ class EngineTests(unittest.TestCase):
         self.llm.items_per_call = 2
         for recent, extra in ((2, []), (0, []), (2, turns(count=5))):
             with self.subTest(recent=recent, extra=len(extra)):
+                self.tearDown()
                 self.setUp()
                 self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000, recent_exchanges=recent)
                 self.engine.protect_last_n = 8
@@ -883,7 +884,7 @@ class EngineTests(unittest.TestCase):
                 self.at_trigger(active)
                 self.assertEqual(engine_module.checkpoint_in(self.engine.compress(copy.deepcopy(active)))["generation"], again["generation"] + 1)
 
-    def desade_sized(self, rows):
+    def large_window(self, rows):
         """A 196,608-token window with the shipped reserve, on a request without tools."""
         self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=4000, output_reserve_tokens=8192, protect_first_n=3, protect_last_n=20)
         self.engine.protect_first_n, self.engine.protect_last_n = 3, 20
@@ -908,6 +909,7 @@ class EngineTests(unittest.TestCase):
                 ("a summary cannot free enough", 9, (6, 7), 295000, 0, {}, False),
                 ("nothing to summarize, fits", 1, (0,), 470000, 0, {}, True)):
             with self.subTest(name):
+                self.tearDown()
                 self.setUp()
                 rows = [*turns(count=older), *self.long_turn(0, steps, request="Please inspect.")]
                 for index in results:
@@ -915,7 +917,7 @@ class EngineTests(unittest.TestCase):
                 if name.startswith("parallel"):
                     rows[-2]["tool_calls"].append({"id": "second", "type": "function", "function": {"name": "read_file", "arguments": "{}"}})
                     rows.append({"role": "tool", "message_uid": "second-result", "tool_call_id": "second", "content": "y" * 4000})
-                self.desade_sized(rows)
+                self.large_window(rows)
                 before = self.returned(rows)
                 limit = 196608 - 8192 - self.engine.settings["safety_tokens"]
                 output = self.engine.compress(copy.deepcopy(rows), current_tokens=before, **options)
@@ -930,12 +932,57 @@ class EngineTests(unittest.TestCase):
                     self.assertEqual(self.engine._last_summary_error, engine_module.OVER_BUDGET)
                     self.assertGreater(self.engine._unchanged_passes, 0)
 
+    def test_count_live_tool_content_without_changing_the_original(self):
+        rows = self.long_turn(0, 1, request="Inspect.")
+        rows[-1]["content"] = "Original. " * 62000
+        self.large_window(rows)
+        live = copy.deepcopy(rows)
+        live[-1]["content"] = "Pruned for the provider."
+        self.assertIs(self.engine.compress(live), live)
+        self.assertAlmostEqual(self.engine.last_result["tokens"], self.returned(live), delta=8)
+        self.assertFalse(self.engine._last_compress_aborted)
+        tokenizer, exact = self.counted()
+        with tokenizer:
+            self.assertIs(self.engine.compress(live), live)
+            self.assertEqual(self.engine.last_result["tokens"], exact(live))
+            live[-1]["content"] = "Expanded. " * 80000
+            self.assertIs(self.engine.compress(live, current_tokens=150000), live)
+            self.assertTrue(self.engine._last_compress_aborted)
+            self.assertEqual(self.engine.last_result["tokens"], exact(live))
+        self.assertEqual(self.database.originals, rows)
+
+    def test_live_projection_only_affects_counts_and_never_source_recall(self):
+        rows = self.long_turn(0, 40, request="Inspect.")
+        self.large_window(rows)
+        live = copy.deepcopy(rows)
+        live[2]["content"] = "Projected result"
+        tokenizer, exact = self.counted()
+        with tokenizer:
+            self.at_trigger(live)
+            output = self.engine.compress(live)
+            self.assertEqual(self.engine.last_result["tokens_before"], exact(live))
+            self.assertEqual(self.engine.last_result["tokens"], exact(output))
+        self.adopt(output)
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": [rows[2]["message_uid"]]}))
+        self.assertEqual(recalled["messages"], [rows[2]])
+
+    def test_malformed_timing_counters_cannot_abort_compaction(self):
+        messages = self.initial()
+        path = engine_module.data_path(self.home) / "compaction-time.json"
+        for overall, sessions in (({"passes": "bad"}, {}), ({}, {"broken": None}), ({}, {"broken": {"last_at": []}})):
+            with self.subTest(overall=overall, sessions=sessions):
+                engine_module.private_json(path, {"version": 1, "all": overall, "sessions": sessions})
+                result = self.engine.compress(messages, force=True)
+                self.assertIsNotNone(engine_module.checkpoint_in(result))
+                self.assertEqual(engine_module.read_time(self.home)["all"]["passes"], 1)
+
     def test_a_protected_passage_and_repeated_rebuilds_keep_every_source_recallable(self):
         for older in (0, 1, 4):
             with self.subTest(older=older):
+                self.tearDown()
                 self.setUp()
                 active = [*turns(count=older), *self.long_turn(0, 40, request="Long request.")]
-                self.desade_sized(active)
+                self.large_window(active)
                 stored = {row["message_uid"]: copy.deepcopy(row) for row in active}
                 self.at_trigger(active)
                 active = self.adopt(self.engine.compress(copy.deepcopy(active)))
@@ -970,7 +1017,7 @@ class EngineTests(unittest.TestCase):
 
     def test_a_result_that_would_lose_sources_is_refused_and_the_rebuild_stays_queued(self):
         active = self.long_turn(0, 40, request="Long request.")
-        self.desade_sized(active)
+        self.large_window(active)
         self.at_trigger(active)
         active = self.adopt(self.engine.compress(copy.deepcopy(active)))
         head = engine_module.checkpoint_in(active)
