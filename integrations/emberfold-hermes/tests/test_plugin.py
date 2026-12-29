@@ -45,6 +45,7 @@ class Summarizer:
     def __init__(self):
         self.calls = 0
         self.fail = False
+        self.items_per_call = 64
 
     def complete(self, **kwargs):
         self.calls += 1
@@ -54,7 +55,7 @@ class Summarizer:
         assert "tools" not in kwargs
         payload = json.loads(kwargs["messages"][-1]["content"])
         items = copy.deepcopy(payload["previous"]["items"])
-        for excerpt in payload["excerpts"]:
+        for excerpt in payload["excerpts"][:self.items_per_call]:
             identity = "item-" + excerpt["message_id"]
             if any(item["id"] == identity for item in items):
                 continue
@@ -552,6 +553,162 @@ class EngineTests(unittest.TestCase):
         self.engine.update_from_response({"prompt_tokens": 16000})
         self.assertFalse(self.engine.awaiting_real_usage_after_compression)
         self.assertEqual(self.engine.last_prompt_tokens, 16000)
+
+    def long_turn(self, start, count, *, request=None):
+        """Finished tool steps of one turn, as Hermes stores them while the turn is still running."""
+        rows = [{"role": "user", "message_uid": f"turn-{start}", "content": request}] if request else []
+        for index in range(start, start + count):
+            call = {"id": f"step-{index}", "type": "function", "function": {"name": "terminal", "arguments": json.dumps({"command": f"check {index}"})}}
+            rows.extend([{"role": "assistant", "message_uid": f"step-call-{index}", "content": None, "tool_calls": [call]},
+                         {"role": "tool", "message_uid": f"step-result-{index}", "tool_call_id": call["id"], "content": f"Result {index}. " * 60}])
+        return rows
+
+    def at_trigger(self, messages):
+        """Set a window whose trigger the measured request has just passed."""
+        self.engine.context_length = 1000000
+        self.assertIs(self.engine.compress(messages), messages)
+        self.engine.context_length = int(self.engine.last_result["tokens"] / self.engine.settings["trigger_ratio"]) + 1024 + self.engine.settings["safety_tokens"] - 32
+
+    def adopt(self, output):
+        self.database.commit(output)
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        return copy.deepcopy(self.database.active)
+
+    def test_each_successful_pass_reports_progress_to_hermes(self):
+        # Hermes gives back its passes per turn only when the engine reports progress and the next real count is under the trigger.
+        messages = self.initial()
+        self.assertFalse(self.engine._last_compression_made_progress)
+        self.engine.compress(messages, force=True)
+        self.assertTrue(self.engine._last_compression_made_progress)
+        self.engine._verify_compaction_cleared_threshold = True
+        self.engine.update_from_response({"prompt_tokens": 100})
+        self.assertFalse(self.engine._verify_compaction_cleared_threshold)
+        self.assertIs(self.engine.compress(messages), messages)
+        self.assertFalse(self.engine._last_compression_made_progress)
+        self.engine.compress(messages, force=True)
+        self.llm.fail = True
+        with self.assertRaises(protocol.EmberfoldError):
+            self.engine.compress(messages, force=True)
+        self.assertFalse(self.engine._last_compression_made_progress)
+
+    def test_an_unchanged_pass_waits_for_growth_before_the_next(self):
+        messages = self.initial()
+        self.engine.update_model("synthetic", 100000)
+        self.engine.threshold_tokens = trigger = 75000
+        limit = 100000 - 1024 - self.engine.settings["safety_tokens"]
+        quarter = (limit - trigger) // 4
+        self.engine.settings["output_reserve_tokens"] = 1024
+        self.assertTrue(self.engine.should_compress(trigger))
+        self.assertIs(self.engine.compress(messages, current_tokens=trigger), messages)
+        self.assertFalse(self.engine.should_compress(trigger + quarter - 1))
+        self.assertTrue(self.engine.should_compress(trigger + quarter))
+        self.assertIs(self.engine.compress(messages, current_tokens=trigger + quarter), messages)
+        self.assertFalse(self.engine.should_compress(trigger + 3 * quarter - 1))
+        self.assertTrue(self.engine.should_compress(trigger + 3 * quarter + 1))
+        # A request that no longer leaves room for a reply is never held back.
+        for _ in range(6):
+            self.engine.compress(messages, current_tokens=trigger + 3 * quarter)
+        self.assertTrue(self.engine.should_compress(limit))
+        self.engine.compress(messages, force=True)
+        self.assertTrue(self.engine.should_compress(trigger))
+
+    def test_an_unavailable_summarizer_does_not_end_a_turn_that_still_fits(self):
+        messages = self.initial()
+        self.at_trigger(messages)
+        self.engine.settings["output_reserve_tokens"] = 1024
+        limit = self.engine.context_length - 1024 - self.engine.settings["safety_tokens"]
+        self.engine.threshold_tokens = trigger = int(limit * self.engine.settings["trigger_ratio"])
+        self.llm.fail = True
+        self.assertIs(self.engine.compress(messages, current_tokens=trigger), messages)
+        self.assertEqual(self.engine.last_error, "PROVIDER_FAILED")
+        self.assertFalse(self.engine.should_compress(trigger))
+        for options in ({"current_tokens": limit}, {"current_tokens": trigger, "force": True}, {"current_tokens": trigger, "bypass_cooldown": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(protocol.EmberfoldError, "PROVIDER_FAILED"):
+                self.engine.compress(messages, **options)
+        self.assertEqual(self.database.active, messages)
+
+    def test_a_running_turn_is_compacted_step_by_step(self):
+        request = "Long request: repair every \U0001f98a synthetic module."
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
+        self.engine.protect_last_n = 8
+        self.llm.items_per_call = 4
+        active = [*turns(count=2), *self.long_turn(0, 40, request=request)]
+        self.database.commit(active)
+        exact = copy.deepcopy(active[:5])
+        for generation in range(1, 6):
+            with self.subTest(generation=generation):
+                self.at_trigger(active)
+                before = self.engine.last_result["tokens"]
+                output = self.engine.compress(copy.deepcopy(active))
+                checkpoint = engine_module.checkpoint_in(output)
+                self.assertEqual(checkpoint["generation"], generation)
+                self.assertLess(self.engine.last_result["tokens"], before)
+                # Both recent exchanges, the request and the configured tail stay exact, and Hermes has nothing to join.
+                self.assertEqual(output[1:6], exact)
+                self.assertEqual(output[-8:], active[-8:])
+                self.assertEqual(self.hermes_joined(output), output)
+                self.assertTrue(all(identity.startswith("step-") for identity in checkpoint["source_message_ids"]))
+                active = [*self.adopt(output), *self.long_turn(40 * generation, 10)]
+                self.database.commit(active)
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["step-result-0"]}))
+        self.assertEqual(recalled["messages"][0]["content"], "Result 0. " * 60)
+        # Once the turn is over, the rest of it is an ordinary exchange that can be summarized whole.
+        active = [*active, {"role": "assistant", "message_uid": "turn-done", "content": "Repaired."}, *turns(50, 8)]
+        self.database.commit(active)
+        final = engine_module.checkpoint_in(self.engine.compress(copy.deepcopy(active), force=True))
+        self.assertTrue({"turn-0", "turn-done"} <= set(final["source_message_ids"]))
+
+    def test_steps_carry_their_request_and_an_old_request_is_marked_as_older(self):
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
+        self.llm.items_per_call = 4
+        active = self.long_turn(0, 40, request="Long request.")
+        self.database.commit(active)
+        self.at_trigger(active)
+        prompts, complete = [], self.llm.complete
+
+        def capture(**kwargs):
+            prompts.append(json.loads(kwargs["messages"][-1]["content"]))
+            return complete(**kwargs)
+
+        with patch.object(self.llm, "complete", side_effect=capture):
+            output = self.engine.compress(active)
+            self.assertEqual(prompts[0]["continuing_requests"], ["Long request."])
+            self.assertNotIn("turn-0", [excerpt["message_id"] for excerpt in prompts[0]["excerpts"]])
+            active = [*self.adopt(output), {"role": "assistant", "message_uid": "turn-done", "content": "Done."}, *turns(50, 6)]
+            self.database.commit(active)
+            prompts.clear()
+            self.engine.compress(active, force=True)
+        marked = {excerpt["message_id"] for prompt in prompts for excerpt in prompt["excerpts"] if excerpt.get("older_than_previous")}
+        self.assertEqual(marked, {"turn-0"})
+        self.assertTrue(all("continuing_requests" not in prompt for prompt in prompts))
+
+    def test_recent_long_exchange_and_tail_yield_only_as_a_last_resort(self):
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
+        self.engine.protect_last_n = 40
+        active = [*self.long_turn(0, 30, request="Finished long request."), {"role": "assistant", "message_uid": "turn-done", "content": "Done."},
+                  {"role": "user", "message_uid": "next", "content": "Next request."}]
+        self.database.commit(active)
+        self.at_trigger(active)
+        output = self.engine.compress(copy.deepcopy(active))
+        self.assertEqual(output[1], active[0])
+        self.assertEqual(output[-40:], active[-40:])
+        self.assertEqual(self.hermes_joined(output), output)
+        # A tail that fills the window by itself shrinks to its newest messages instead of blocking compaction.
+        self.engine.protect_last_n = 200
+        output = self.engine.compress(copy.deepcopy(active))
+        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertEqual(output[-engine_module.SHORTEST_TAIL:], active[-engine_module.SHORTEST_TAIL:])
+        self.assertEqual(output[1], active[0])
+
+    def test_steps_hermes_has_not_stored_stay_in_the_request(self):
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
+        stored, fresh = self.long_turn(0, 30, request="Long request."), self.long_turn(30, 6)
+        self.database.commit(stored)
+        active = [*stored, *fresh]
+        self.at_trigger(active)
+        output = self.engine.compress(copy.deepcopy(active))
+        self.assertTrue(set(engine_module.checkpoint_in(output)["source_message_ids"]) <= {row["message_uid"] for row in stored})
+        self.assertEqual(output[-len(fresh):], fresh)
 
     def test_context_use_includes_cached_prompt_tokens(self):
         usage = {"input_tokens": 703, "output_tokens": 877, "cache_read_tokens": 147068, "cache_write_tokens": 0}

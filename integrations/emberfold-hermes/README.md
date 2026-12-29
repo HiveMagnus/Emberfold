@@ -80,6 +80,17 @@ complete exchanges to restore headroom. Manual compaction of a long, fitting
 request summarizes a bounded portion of the older history. Later exchanges
 remain verbatim in either case. If that work leaves the request over the hard
 limit, Emberfold can retry with more history within the same deadline.
+
+When older exchanges cannot free enough, automatic compaction also summarizes finished
+steps of the running turn. A step is one assistant message with its tool results. The
+turn's request stays word for word, and so do the newest steps within `protect_last_n`.
+If that is still not enough, the recent exchanges are summarized too, and the kept tail
+can shrink to its newest messages. One very long turn can therefore be compacted as
+often as it needs.
+
+If the summarizer fails or returns an invalid summary while the request still fits, the
+turn continues unchanged and Emberfold tries again after the request has grown.
+
 When Hermes's own estimate exceeds its hard window, Emberfold attempts to
 reduce the request even if its rendered measurement fits. This allows the
 request to pass Hermes's preflight guard on a subsequent check.
