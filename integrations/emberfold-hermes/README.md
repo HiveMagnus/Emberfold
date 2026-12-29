@@ -83,25 +83,38 @@ limit, Emberfold can retry with more history within the same deadline.
 
 When older exchanges cannot free enough, automatic compaction also summarizes finished
 steps of the running turn. A step is one assistant message with its tool results. The
-turn's request stays word for word, and so do the newest steps within `protect_last_n`.
-If that is still not enough, the recent exchanges are summarized too, and the kept tail
-can shrink to its newest messages. One very long turn can therefore be compacted as
-often as it needs.
+turn's request stays word for word, and so do the newest messages within `protect_last_n`.
+If that is still not enough, the recent exchanges are summarized too. One very long turn
+can therefore be compacted as often as it needs.
+
+A turn that already uses tools is compacted to about 82% of the trigger, so it pauses less
+often. Compaction at the start of a turn frees less, as before.
+A very long exchange gives up only the steps needed to get there. The messages within
+`protect_last_n` give way only when the turn would otherwise stop: the request no longer
+fits, or Hermes allows no other pass. The newest messages, up to six, stay even then.
+
+`hermes emberfold status --json` reports the time spent compacting under
+`compaction_time`: passes, total and summarizer time, the longest pass and the tokens
+freed. It holds no message content.
 
 If the summarizer fails or returns an invalid summary while the request still fits, the
 turn continues unchanged and Emberfold tries again after the request has grown.
+
+When even the newest messages exceed the safe input limit, automatic compaction leaves
+every message as it was, reports the real size, and has Hermes show the reason.
 
 When Hermes's own estimate exceeds its hard window, Emberfold attempts to
 reduce the request even if its rendered measurement fits. This allows the
 request to pass Hermes's preflight guard on a subsequent check.
 
 When a valid model summary exceeds its budget, Emberfold keeps complete items
-and their relationship targets together. A manual compaction can keep
+and their relationship targets together. A compaction can keep
 supported items from a batch that also contains unsupported citations or
-relationships. The checkpoint still resolves back to retained original
+relationships. A summary with no usable new item is still rejected. The checkpoint still resolves back to retained original
 messages, including passages omitted from the visible summary.
 Summarization uses bounded previews of long tool outputs and arguments.
-Exact tool calls and results remain available through Emberfold recall.
+Exact tool calls and results remain available through Emberfold recall. A recall over its
+output limit leaves out the model's reasoning and says so.
 
 The `emberfold_compression` auxiliary task inherits Hermes's `compression` model.
 Change it through Hermes's auxiliary-model configuration; no credential copying

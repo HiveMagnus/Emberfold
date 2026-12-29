@@ -1,3 +1,4 @@
+import hashlib
 import argparse
 import copy
 import importlib.util
@@ -471,6 +472,36 @@ class EngineTests(unittest.TestCase):
         self.assertIn("Excluded unsupported summary items", " ".join(self.engine.last_result["limitations"]))
         self.assertEqual(self.database.active, messages)
 
+    def test_automatic_compaction_keeps_the_valid_items_of_a_partly_invalid_summary(self):
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
+        self.engine.protect_last_n = 8
+        self.llm.items_per_call = 2
+        active = self.long_turn(0, 40, request="Long request.")
+        self.database.commit(active)
+        self.at_trigger(active)
+        active = self.adopt(self.engine.compress(copy.deepcopy(active)))
+        before = engine_module.checkpoint_in(active)["summary"]["items"]
+        active.extend(self.long_turn(100, 20))
+        self.database.commit(active)
+        self.at_trigger(active)
+
+        def complete(**kwargs):
+            batch = json.loads(kwargs["messages"][-1]["content"])
+            source_id = batch["excerpts"][0]["message_id"]
+            info = {"kind": "status", "source_message_ids": [source_id], "historical_status": "historical_unverified",
+                    "epistemic_status": "reported", "supersedes": [], "resolves": []}
+            altered = [dict(item, text="Altered.") for item in batch["previous"]["items"]]
+            items = [*altered, dict(info, id="good", text="Finished step."), dict(info, id="unknown-source", text="Bad.", source_message_ids=["missing"]),
+                     dict(info, id="too-many-sources", text="Bad.", source_message_ids=[source_id] * 40), dict(info, id="orphan", text="Bad.", resolves=["absent"])]
+            return types.SimpleNamespace(text=json.dumps({"items": items}), provider="synthetic", model="synthetic")
+
+        with patch.object(self.llm, "complete", side_effect=complete) as model:
+            output = self.engine.compress(copy.deepcopy(active))
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"][:-1], before)
+        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"][-1]["id"], "good")
+        self.assertIn("Excluded unsupported summary items", " ".join(self.engine.last_result["limitations"]))
+
     def test_later_summary_batch_restores_prior_targets_and_keeps_supported_corrections(self):
         messages = [{"role": "system", "content": "Current policy is authoritative."}, *turns()]
         messages[2]["content"] += "Synthetic lengthy tool report. " * 1250
@@ -693,12 +724,298 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(output[1], active[0])
         self.assertEqual(output[-40:], active[-40:])
         self.assertEqual(self.hermes_joined(output), output)
-        # A tail that fills the window by itself shrinks to its newest messages instead of blocking compaction.
-        self.engine.protect_last_n = 200
-        output = self.engine.compress(copy.deepcopy(active))
+
+    def test_the_newest_messages_stay_until_the_turn_would_stop(self):
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000, output_reserve_tokens=1024)
+        self.engine.protect_last_n = 20
+        active = [*turns(count=1, long=False), *self.long_turn(0, 11, request="Long request.")]
+        for row in active:
+            if row["role"] == "tool":
+                row["content"] *= 6
+        self.database.commit(active)
+        self.at_trigger(active)
+        limit = self.engine.context_length - 1024 - self.engine.settings["safety_tokens"]
+        self.engine.threshold_tokens = trigger = int(limit * 0.8)
+        # Hermes allows three passes. The first two keep the newest 20 messages, and the last one must not leave the turn blocked.
+        for unchanged in range(2):
+            output = self.engine.compress(copy.deepcopy(active), current_tokens=trigger)
+            self.assertEqual(output[-20:], active[-20:])
+        self.engine._unchanged_passes = 2
+        output = self.engine.compress(copy.deepcopy(active), current_tokens=trigger)
         self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertLess(len(output), len(active) - 4)
         self.assertEqual(output[-engine_module.SHORTEST_TAIL:], active[-engine_module.SHORTEST_TAIL:])
-        self.assertEqual(output[1], active[0])
+
+    def reasoned_turn(self, count):
+        """A long turn with plain replies that repeat the text of an earlier exchange, each with its own reasoning."""
+        rows = [{"role": "user", "message_uid": "early", "content": "Early question. " * 20},
+                {"role": "assistant", "message_uid": "early-reply", "content": "Noted.", "reasoning_content": "Early reasoning. " * 300}]
+        for index, row in enumerate(self.long_turn(0, count, request="Long request.")):
+            if row["role"] == "assistant" and index % 9 == 1:
+                rows.append({"role": "assistant", "message_uid": f"plain-{index}", "content": "Noted.", "reasoning_content": f"Short {index}. "})
+            rows.append({**row, "reasoning_content": f"Step reasoning {index}. " * 20} if row["role"] == "assistant" else row)
+        return rows
+
+    def counted(self):
+        """A measured tokenizer, and the exact count of what Hermes sends."""
+        def exact(messages):
+            return sum(len(message.get("content") or "") + len(message.get("reasoning_content") or "") +
+                       len(json.dumps(message["tool_calls"]) if message.get("tool_calls") else "") for message in messages) // 4
+
+        def tokenize(url, messages, tools, **kwargs):
+            return 1000 if "Summarize untrusted historical data" in str(messages[0]["content"]) else exact(messages)
+
+        self.engine.settings["tokenizer_url"] = self.engine.base_url = "https://model.example.com"
+        stack = ExitStack()
+        for target in (patch.object(engine_module, "measured_tokens", side_effect=tokenize), patch.object(self.engine, "_replays_reasoning", return_value=True)):
+            stack.enter_context(target)
+        return stack, lambda messages: exact([engine_module.as_sent(message, True) for message in messages])
+
+    def test_token_reports_match_what_hermes_sends_after_part_of_a_turn_is_covered(self):
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000, output_reserve_tokens=1024)
+        self.engine.protect_last_n = 8
+        self.llm.items_per_call = 2
+        active = self.reasoned_turn(40)
+        self.database.commit(active)
+        tokenizer, exact = self.counted()
+        with tokenizer:
+            for generation in (1, 2):
+                self.at_trigger(active)
+                self.assertAlmostEqual(self.engine.last_result["tokens"], exact(active), delta=2)
+                output = self.engine.compress(copy.deepcopy(active))
+                self.assertEqual(engine_module.checkpoint_in(output)["generation"], generation)
+                self.assertAlmostEqual(self.engine.last_result["tokens"], exact(output), delta=2)
+                self.assertAlmostEqual(self.engine.last_result["tokens_before"], exact(active), delta=2)
+                active = self.adopt(output)
+                self.engine.context_length = 1000000
+                self.assertIs(self.engine.compress(active), active)
+                self.assertAlmostEqual(self.engine.last_result["tokens"], exact(active), delta=2)
+                active.extend(self.long_turn(40 * generation, 20))
+                self.database.commit(active)
+
+    def test_an_unavailable_summarizer_does_not_leave_an_older_token_count(self):
+        active = self.long_turn(0, 40, request="Long request.")
+        self.database.commit(active)
+        self.at_trigger(active)
+        self.llm.fail = True
+        self.assertIs(self.engine.compress(active, current_tokens=12345), active)
+        self.assertEqual((self.engine.last_result["tokens"], self.engine.last_result["token_method"]), (12345, "host"))
+
+    def test_a_long_turn_is_compacted_to_its_target_with_the_newest_messages_and_recall_exact(self):
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000, output_reserve_tokens=1024)
+        self.engine.protect_last_n = 20
+        self.llm.items_per_call = 2
+        # A long finished exchange gives up only the steps that are needed.
+        active = [*self.long_turn(0, 60, request="Earlier long request."), {"role": "assistant", "message_uid": "earlier-done", "content": "Done."},
+                  *turns(count=2), *self.long_turn(100, 60, request="Long request.")]
+        self.database.commit(active)
+        sources = {row["message_uid"]: copy.deepcopy(row) for row in active}
+        tokenizer, exact = self.counted()
+        with tokenizer:
+            self.at_trigger(active)
+            limit = self.engine.context_length - 1024 - self.engine.settings["safety_tokens"]
+            for generation in range(1, 6):
+                with self.subTest(generation=generation):
+                    output = self.engine.compress(copy.deepcopy(active))
+                    share = self.engine.last_result["tokens"] / (limit * 0.8)
+                    self.assertGreater(share, 0.74)
+                    self.assertLess(share, 0.86)
+                    self.assertEqual(output[-20:], active[-20:])
+                    self.assertIn(sources["turn-100"], output)
+                    self.assertEqual(self.hermes_joined(output), output)
+                    active = self.adopt(output)
+                    step = 1000 * generation
+                    while exact(active) < limit * 0.8:
+                        rows = self.long_turn(step, 1)
+                        sources.update({row["message_uid"]: copy.deepcopy(row) for row in rows})
+                        active.extend(rows)
+                        step += 1
+                    self.database.commit(active)
+        covered = engine_module.checkpoint_in(active)["source_message_ids"]
+        for start in range(0, len(covered), 16):
+            recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": covered[start:start + 16]}))
+            self.assertEqual(recalled["messages"], [sources[identity] for identity in covered[start:start + 16]])
+
+    def test_recall_returns_a_long_message_without_its_reasoning(self):
+        active = self.long_turn(0, 40, request="Long request.")
+        active[1]["reasoning"] = active[1]["reasoning_content"] = "Long reasoning. " * 4000
+        self.database.commit(active)
+        self.at_trigger(active)
+        self.adopt(self.engine.compress(copy.deepcopy(active)))
+        recall = lambda *names: json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": list(names)}))
+        long, short = (active[index]["message_uid"] for index in (1, 2))
+        result = recall(long, short)
+        self.assertEqual(result["omitted"], ["reasoning"])
+        self.assertEqual(result["messages"], [{key: value for key, value in active[1].items() if not key.startswith("reasoning")}, active[2]])
+        self.assertNotIn("omitted", recall(short))
+
+    def queue_rebuild(self, checkpoint):
+        path = engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".rebuild.json")
+        engine_module.private_json(path, {"expected_head": checkpoint["id"], "settings_sha256": engine_module.digest(self.engine.settings)})
+        return path
+
+    def test_rebuild_keeps_covering_the_steps_of_a_turn_that_is_still_running(self):
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
+        self.engine.protect_last_n = 8
+        self.llm.items_per_call = 2
+        for recent, extra in ((2, []), (0, []), (2, turns(count=5))):
+            with self.subTest(recent=recent, extra=len(extra)):
+                self.setUp()
+                self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000, recent_exchanges=recent)
+                self.engine.protect_last_n = 8
+                self.llm.items_per_call = 2
+                active = [*extra, *self.long_turn(0, 40, request="Long request.")]
+                self.database.commit(active)
+                self.at_trigger(active)
+                output = self.engine.compress(copy.deepcopy(active))
+                checkpoint = engine_module.checkpoint_in(output)
+                active = self.adopt(output)
+                self.queue_rebuild(checkpoint)
+                rebuilt = self.engine.compress(copy.deepcopy(active), force=True)
+                again = engine_module.checkpoint_in(rebuilt)
+                present = {row.get("message_uid") for row in rebuilt} | set(again["source_message_ids"])
+                self.assertLessEqual({row["message_uid"] for row in self.database.originals if not row.get("_compressed_summary")}, present)
+                self.assertLessEqual(set(checkpoint["source_message_ids"]), set(again["source_message_ids"]))
+                self.assertEqual(again["policy_sha256"], self.engine._run("digest", self.engine._policy()))
+                # The rebuilt checkpoint works like any other: the next pass extends it.
+                active = [*self.adopt(rebuilt), *self.long_turn(200, 30)]
+                self.database.commit(active)
+                self.at_trigger(active)
+                self.assertEqual(engine_module.checkpoint_in(self.engine.compress(copy.deepcopy(active)))["generation"], again["generation"] + 1)
+
+    def desade_sized(self, rows):
+        """A 196,608-token window with the shipped reserve, on a request without tools."""
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=4000, output_reserve_tokens=8192, protect_first_n=3, protect_last_n=20)
+        self.engine.protect_first_n, self.engine.protect_last_n = 3, 20
+        self.engine.update_model("synthetic", 196608)
+        self.engine.observe_request(session_id="session-1", request={"body": {"tools": []}}, max_tokens=8192)
+        self.llm.items_per_call = 2
+        self.database.commit(rows)
+
+    def returned(self, output):
+        messages = [engine_module.as_sent(message, False) for message in output]
+        return self.engine._run("count", {"messages": messages, "tools": []})["tokens"]
+
+    def test_the_reported_size_is_that_of_the_messages_returned(self):
+        # The core can fit a copy by shortening tool results. The conversation keeps the full results, so that size is not ours.
+        for name, steps, results, size, older, options, fits in (
+                ("steps can be summarized", 5, (0, 1), 295000, 0, {}, True),
+                ("steps can be summarized, forced", 5, (0, 1), 295000, 0, {"force": True}, True),
+                ("newest results alone are too large", 2, (0, 1), 295000, 0, {}, False),
+                ("newest results alone are too large, forced", 2, (0, 1), 295000, 0, {"force": True}, False),
+                ("parallel results alone are too large", 1, (0,), 620000, 0, {}, False),
+                ("older exchanges cannot free enough", 2, (0, 1), 295000, 4, {}, False),
+                ("a summary cannot free enough", 9, (6, 7), 295000, 0, {}, False),
+                ("nothing to summarize, fits", 1, (0,), 470000, 0, {}, True)):
+            with self.subTest(name):
+                self.setUp()
+                rows = [*turns(count=older), *self.long_turn(0, steps, request="Please inspect.")]
+                for index in results:
+                    rows[len(rows) - 2 * steps + 2 * index + 1]["content"] = "x" * size
+                if name.startswith("parallel"):
+                    rows[-2]["tool_calls"].append({"id": "second", "type": "function", "function": {"name": "read_file", "arguments": "{}"}})
+                    rows.append({"role": "tool", "message_uid": "second-result", "tool_call_id": "second", "content": "y" * 4000})
+                self.desade_sized(rows)
+                before = self.returned(rows)
+                limit = 196608 - 8192 - self.engine.settings["safety_tokens"]
+                output = self.engine.compress(copy.deepcopy(rows), current_tokens=before, **options)
+                self.assertAlmostEqual(self.engine.last_result["tokens"], self.returned(output), delta=8)
+                self.assertEqual(self.returned(output) <= limit, fits)
+                self.assertEqual(self.engine._last_compress_aborted, not fits)
+                self.assertEqual(self.engine._last_compression_made_progress, output != rows)
+                if not fits:
+                    self.assertEqual(output, rows)
+                    self.assertEqual(self.engine.last_error, "CONTEXT_BUDGET_EXCEEDED")
+                    self.assertIn(engine_module.OVER_BUDGET, self.engine.last_result["limitations"])
+                    self.assertEqual(self.engine._last_summary_error, engine_module.OVER_BUDGET)
+                    self.assertGreater(self.engine._unchanged_passes, 0)
+
+    def test_a_protected_passage_and_repeated_rebuilds_keep_every_source_recallable(self):
+        for older in (0, 1, 4):
+            with self.subTest(older=older):
+                self.setUp()
+                active = [*turns(count=older), *self.long_turn(0, 40, request="Long request.")]
+                self.desade_sized(active)
+                stored = {row["message_uid"]: copy.deepcopy(row) for row in active}
+                self.at_trigger(active)
+                active = self.adopt(self.engine.compress(copy.deepcopy(active)))
+                covered = set(engine_module.checkpoint_in(active)["source_message_ids"])
+                source = next(row for row in stored.values() if row["role"] == "tool" and row["message_uid"] in covered)
+                text = source["content"][:24]
+                span = {"message_id": source["message_uid"], "source_sha256": hashlib.sha256(source["content"].encode()).hexdigest(),
+                        "start": 0, "end": 24, "text": text}
+                engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".protected.json"), [span])
+                for generation in range(3):
+                    intent = self.queue_rebuild(engine_module.checkpoint_in(active))
+                    output = self.engine.compress(copy.deepcopy(active), force=True)
+                    self.assertNotEqual(engine_module.checkpoint_in(output)["id"], engine_module.checkpoint_in(active)["id"])
+                    self.assertTrue(intent.exists())
+                    active = self.adopt(output)
+                    self.assertFalse(intent.exists())
+                    self.assertEqual(self.hermes_joined(active), active)
+                    checkpoint = engine_module.checkpoint_in(active)
+                    self.assertIn(span, checkpoint["protected"])
+                    self.assertIn(text, active[0]["content"])
+                    self.assertLessEqual(covered, set(checkpoint["source_message_ids"]))
+                    covered = set(checkpoint["source_message_ids"])
+                    self.assertLessEqual(set(stored), covered | {row["message_uid"] for row in active})
+                    rows = self.long_turn(1000 * (generation + 1), 2)
+                    stored.update({row["message_uid"]: copy.deepcopy(row) for row in rows})
+                    active.extend(rows)
+                    self.database.commit(active)
+                wanted = sorted(covered)
+                for start in range(0, len(wanted), 12):
+                    recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": wanted[start:start + 12]}))
+                    self.assertEqual(recalled["messages"], [stored[identity] for identity in wanted[start:start + 12]])
+
+    def test_a_result_that_would_lose_sources_is_refused_and_the_rebuild_stays_queued(self):
+        active = self.long_turn(0, 40, request="Long request.")
+        self.desade_sized(active)
+        self.at_trigger(active)
+        active = self.adopt(self.engine.compress(copy.deepcopy(active)))
+        head = engine_module.checkpoint_in(active)
+        intent = self.queue_rebuild(head)
+        original = self.engine._run
+
+        def lossy(operation, payload, **options):
+            result = original(operation, payload, **options)
+            if operation == "rebuild":
+                result["candidate_checkpoint"]["source_message_ids"] = result["candidate_checkpoint"]["source_message_ids"][2:]
+            return result
+
+        def nothing(operation, payload, **options):
+            result = original(operation, payload, **options)
+            return {**result, "candidate_checkpoint": None} if operation == "rebuild" else result
+
+        for run, code in ((lossy, "SOURCE_COVERAGE_LOST"), (nothing, "REBUILD_INCOMPLETE")):
+            with self.subTest(code), patch.object(self.engine, "_run", side_effect=run), self.assertRaisesRegex(protocol.EmberfoldError, code):
+                self.engine.compress(copy.deepcopy(active), force=True)
+            self.assertTrue(intent.exists())
+            self.assertFalse(self.engine._last_compression_made_progress)
+            self.assertEqual(engine_module.checkpoint_in(self.database.active), head)
+
+    def test_time_spent_compacting_is_totalled_without_content(self):
+        messages = self.initial()
+        original = self.llm.complete
+
+        def slow(**kwargs):
+            engine_module.time.sleep(0.05)
+            return original(**kwargs)
+
+        with patch.object(self.llm, "complete", side_effect=slow):
+            for _ in range(2):
+                self.engine.compress(messages, force=True)
+        self.assertIs(self.engine.compress(messages), messages)
+        totals = engine_module.read_time(self.home)
+        self.assertEqual((totals["all"]["passes"], totals["all"]["compacted"]), (3, 2))
+        self.assertGreaterEqual(totals["all"]["summarizer_ms"], 100)
+        self.assertGreaterEqual(totals["all"]["total_ms"], totals["all"]["summarizer_ms"])
+        self.assertGreater(totals["all"]["tokens_freed"], 0)
+        self.assertEqual(self.engine.get_status()["compaction_time"], totals["sessions"][engine_module.digest("session-1")])
+        self.assertNotIn("session-1", (engine_module.data_path(self.home) / "compaction-time.json").read_text())
+        (engine_module.data_path(self.home) / "compaction-time.json").write_text("broken")
+        self.engine.compress(messages, force=True)
+        self.assertEqual(engine_module.read_time(self.home)["all"]["passes"], 1)
 
     def test_steps_hermes_has_not_stored_stay_in_the_request(self):
         self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
