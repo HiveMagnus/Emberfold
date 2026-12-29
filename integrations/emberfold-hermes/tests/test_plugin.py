@@ -472,6 +472,36 @@ class EngineTests(unittest.TestCase):
         self.assertIn("Excluded unsupported summary items", " ".join(self.engine.last_result["limitations"]))
         self.assertEqual(self.database.active, messages)
 
+    def test_automatic_compaction_keeps_the_valid_items_of_a_partly_invalid_summary(self):
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
+        self.engine.protect_last_n = 8
+        self.llm.items_per_call = 2
+        active = self.long_turn(0, 40, request="Long request.")
+        self.database.commit(active)
+        self.at_trigger(active)
+        active = self.adopt(self.engine.compress(copy.deepcopy(active)))
+        before = engine_module.checkpoint_in(active)["summary"]["items"]
+        active.extend(self.long_turn(100, 20))
+        self.database.commit(active)
+        self.at_trigger(active)
+
+        def complete(**kwargs):
+            batch = json.loads(kwargs["messages"][-1]["content"])
+            source_id = batch["excerpts"][0]["message_id"]
+            info = {"kind": "status", "source_message_ids": [source_id], "historical_status": "historical_unverified",
+                    "epistemic_status": "reported", "supersedes": [], "resolves": []}
+            altered = [dict(item, text="Altered.") for item in batch["previous"]["items"]]
+            items = [*altered, dict(info, id="good", text="Finished step."), dict(info, id="unknown-source", text="Bad.", source_message_ids=["missing"]),
+                     dict(info, id="too-many-sources", text="Bad.", source_message_ids=[source_id] * 40), dict(info, id="orphan", text="Bad.", resolves=["absent"])]
+            return types.SimpleNamespace(text=json.dumps({"items": items}), provider="synthetic", model="synthetic")
+
+        with patch.object(self.llm, "complete", side_effect=complete) as model:
+            output = self.engine.compress(copy.deepcopy(active))
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"][:-1], before)
+        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"][-1]["id"], "good")
+        self.assertIn("Excluded unsupported summary items", " ".join(self.engine.last_result["limitations"]))
+
     def test_later_summary_batch_restores_prior_targets_and_keeps_supported_corrections(self):
         messages = [{"role": "system", "content": "Current policy is authoritative."}, *turns()]
         messages[2]["content"] += "Synthetic lengthy tool report. " * 1250
@@ -875,6 +905,7 @@ class EngineTests(unittest.TestCase):
                 ("newest results alone are too large, forced", 2, (0, 1), 295000, 0, {"force": True}, False),
                 ("parallel results alone are too large", 1, (0,), 620000, 0, {}, False),
                 ("older exchanges cannot free enough", 2, (0, 1), 295000, 4, {}, False),
+                ("a summary cannot free enough", 9, (6, 7), 295000, 0, {}, False),
                 ("nothing to summarize, fits", 1, (0,), 470000, 0, {}, True)):
             with self.subTest(name):
                 self.setUp()

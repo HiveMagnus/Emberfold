@@ -93,6 +93,15 @@ function fitSummary(summary, budget) {
     }
     return kept.size ? { items: summary.items.filter(item => kept.has(item.id)) } : null;
 }
+/** Reads each item by itself, so one malformed item does not hide the others. */
+function readSummary(value) {
+    const whole = SummarySchema.safeParse(value);
+    if (whole.success)
+        return { raw: whole.data, malformed: 0 };
+    const { items } = z.object({ items: z.array(z.unknown()).min(1).max(64) }).parse(value);
+    const read = items.flatMap(item => SummarySchema.shape.items.element.safeParse(item).data ?? []);
+    return { raw: SummarySchema.parse({ items: read }), malformed: items.length - read.length };
+}
 function restoreRelationshipTargets(candidate, previous) {
     const items = candidate.items.slice();
     const present = new Set(items.map(item => item.id));
@@ -111,8 +120,9 @@ function restoreRelationshipTargets(candidate, previous) {
 /** Keep supported items after a failed repair. An invalid item and its dependents stay out together. */
 function supportedItems(candidate, previous, sources) {
     const prior = new Map(previous.items.map(item => [item.id, item]));
-    const items = new Map(candidate.items.filter(item => item.source_message_ids.every(id => sources.has(id)) &&
-        (!prior.has(item.id) || canonical(prior.get(item.id)) === canonical(item))).map(item => [item.id, item]));
+    // A retained item that came back altered keeps its earlier text.
+    const items = new Map(candidate.items.map(item => prior.get(item.id) ?? item)
+        .filter(item => item.source_message_ids.every(id => sources.has(id))).map(item => [item.id, item]));
     for (;;) {
         const incomplete = [...items.values()].filter(item => [...item.supersedes, ...item.resolves].some(id => !items.has(id)));
         if (!incomplete.length)
@@ -443,22 +453,24 @@ async function main() {
                     throw new Error('SUMMARIZER_ROUTE_CHANGED');
                 served = { provider: result.provider, model: result.model };
                 try {
-                    const raw = SummarySchema.parse(JSON.parse(result.text));
+                    const { raw, malformed } = readSummary(JSON.parse(result.text));
                     const restored = restoreRelationshipTargets(raw, batch.previous);
                     let valid;
                     try {
+                        if (malformed)
+                            throw new Error('INVALID_SUMMARY: malformed item');
                         valid = validateSummary(restored, seenSources, batch.previous);
                     }
                     catch (error) {
-                        const manualRepair = request.operation === 'prepare' && preparation?.force;
-                        if (!manualRepair || new Set(raw.items.map(item => item.id)).size !== raw.items.length)
+                        // One bad item does not cost the whole pass. A long turn would wait another minute for the same work.
+                        if (new Set(raw.items.map(item => item.id)).size !== raw.items.length)
                             throw error;
                         const supported = supportedItems(restored, batch.previous, seenSources);
                         const previousIds = new Set(batch.previous.items.map(item => item.id));
                         if (!supported.items.some(item => !previousIds.has(item.id)))
                             throw error;
                         valid = validateSummary(supported, seenSources, batch.previous);
-                        repairedSummaryItems += restored.items.length - valid.items.length;
+                        repairedSummaryItems += malformed + restored.items.length - valid.items.length;
                     }
                     if (tokenEstimate(valid) <= summaryBudget)
                         return canonical(valid);

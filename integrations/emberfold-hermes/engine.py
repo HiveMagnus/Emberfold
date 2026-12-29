@@ -835,7 +835,7 @@ class EmberfoldEngine(ContextEngine):
             self._summary_seconds = 0.0
             self._token_limitations = set()
             self._last_compression_made_progress = self._last_compress_aborted = False
-            self._last_summary_error = None
+            self._last_summary_error = before = before_method = None
             outcome = "failed"
             try:
                 if self._detached and not force:
@@ -872,6 +872,7 @@ class EmberfoldEngine(ContextEngine):
                              and str(message.get("content") or "").startswith(WARNING + MARKER)), None)
                 result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning, handoff=sent, plan=plan)
                 candidate = result["candidate_checkpoint"]
+                before, before_method = result.get("tokens_before"), result.get("tokens", {}).get("method")
                 if not candidate:
                     if intent:
                         raise EmberfoldError("REBUILD_INCOMPLETE: no rebuilt checkpoint was produced")
@@ -939,6 +940,13 @@ class EmberfoldEngine(ContextEngine):
                         and type(current_tokens) is int and current_tokens < limit):
                     # The summarizer is unavailable and the request still fits. Continue the turn and try again as it grows.
                     self.last_result = {"compacted": False, **self._host_tokens(current_tokens), "limitations": ["The summarizer was unavailable, so messages were left unchanged."]}
+                    self._defer_retry(current_tokens)
+                    return messages
+                if self.last_error == "CONTEXT_BUDGET_EXCEEDED" and not force:
+                    # An exception would end the turn in Hermes. Return the messages as they came, with their real size and the reason.
+                    size = {"tokens": before, "token_method": before_method} if before is not None else self._host_tokens(current_tokens)
+                    self.last_result = {"compacted": False, **size, "limitations": [OVER_BUDGET]}
+                    self._last_compress_aborted, self._last_summary_error = True, OVER_BUDGET
                     self._defer_retry(current_tokens)
                     return messages
                 raise

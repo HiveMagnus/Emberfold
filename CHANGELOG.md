@@ -12,8 +12,12 @@
 - Report the size of the messages actually returned. When the newest tool results alone exceeded the limit,
   the plugin returned the request unchanged and reported the size of a shortened copy. It now reports the
   real size and tells Hermes why it could not compact.
+- Keep the turn going when a compaction cannot free enough. An error used to end it in Hermes. The messages
+  stay as they were, and Hermes shows the reason.
 - Count replayed reasoning correctly after part of a turn was summarized. Equal replies could get each
   other's reasoning. A pass that could not reach the summarizer reported the count of an earlier pass.
+- Keep the valid items of a partly invalid summary in automatic compaction too. One bad citation used to
+  discard the pass after the wait.
 - Recall a message whose reasoning alone exceeds the output limit. The result leaves out the reasoning.
 
 ## Hermes Plugin 0.2.9 - 2026-12-28

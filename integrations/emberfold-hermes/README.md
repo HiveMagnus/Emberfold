@@ -99,14 +99,17 @@ freed. It holds no message content.
 If the summarizer fails or returns an invalid summary while the request still fits, the
 turn continues unchanged and Emberfold tries again after the request has grown.
 
+When even the newest messages exceed the safe input limit, automatic compaction leaves
+every message as it was, reports the real size, and has Hermes show the reason.
+
 When Hermes's own estimate exceeds its hard window, Emberfold attempts to
 reduce the request even if its rendered measurement fits. This allows the
 request to pass Hermes's preflight guard on a subsequent check.
 
 When a valid model summary exceeds its budget, Emberfold keeps complete items
-and their relationship targets together. A manual compaction can keep
+and their relationship targets together. A compaction can keep
 supported items from a batch that also contains unsupported citations or
-relationships. The checkpoint still resolves back to retained original
+relationships. A summary with no usable new item is still rejected. The checkpoint still resolves back to retained original
 messages, including passages omitted from the visible summary.
 Summarization uses bounded previews of long tool outputs and arguments.
 Exact tool calls and results remain available through Emberfold recall. A recall over its
