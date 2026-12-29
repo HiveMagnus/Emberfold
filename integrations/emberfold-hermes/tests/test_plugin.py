@@ -1740,6 +1740,32 @@ class EngineTests(unittest.TestCase):
         recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["user-0"]}))
         self.assertTrue(recalled["messages"][0]["content"].endswith(" "))
 
+    def test_sanitized_gateway_projection_uses_only_the_exact_committed_record(self):
+        messages = self.initial()
+        messages[1]["content"] = "<memory-context>Reported tool result."
+        self.database.commit(messages)
+        self.database.originals = copy.deepcopy(self.database.active)
+        active = self.adopt(self.engine.compress(messages, force=True))
+        active.extend(turns(50, 4))
+        self.database.commit(active)
+        marker = active[1]
+        self.assertIn("<memory-context>", marker["content"])
+        marker.pop("_compressed_summary")
+        marker["content"] = marker["content"].replace("<memory-context>", "")
+        snapshot = copy.deepcopy(active)
+        turns_module = types.ModuleType("session_rules.turns")
+        turns_module.sanitize_context = lambda value: value.replace("<memory-context>", "")
+        with patch.dict(sys.modules, {"session_rules.turns": turns_module}):
+            *_, plan = self.engine._prepare(active, True)
+            self.assertEqual(plan["handoff"], marker["content"])
+            output = self.engine.compress(active, force=True)
+            self.assertEqual(engine_module.checkpoint_in(output)["generation"], 2)
+            self.assertEqual(active, snapshot)
+            for change in ({"message_uid": "wrong"}, {"role": "user"},
+                           {"content": marker["content"] + " edited"}):
+                with self.subTest(change=change), self.assertRaisesRegex(protocol.EmberfoldError, "CHECKPOINT_HEAD_CHANGED"):
+                    self.engine.compress([active[0], {**marker, **change}, *active[2:]], force=True)
+
     def test_native_gateway_projection_recovers_host_committed_summary_marker(self):
         output = self.engine.compress(self.initial(), force=True)
         self.database.commit(output)
