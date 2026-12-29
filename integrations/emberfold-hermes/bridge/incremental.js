@@ -96,8 +96,6 @@ export function fits(items, budget) {
 }
 /** The model edits prose only. The host owns citations, epistemic state and the complete relationship graph. */
 export function consolidation(previous, added, budget) {
-    if (previous.items.length + added.length > 64)
-        invalid('no space for additional items');
     const items = previous.items.map(({ id, kind, text, epistemic_status, supersedes, resolves }) => ({ id, kind, text, epistemic_status, supersedes, resolves }));
     const excess = Math.max(0, tokenEstimate({ items: [...previous.items, ...added] }) - budget);
     return { items, minimum_bytes_to_save: excess * 3 };
@@ -112,31 +110,55 @@ function preservesLiterals(original, text) {
     const negative = /\b(?:no|not|never|without|forbidden|prohibited|cannot|mustn't|don't)\b/iu;
     return unfinished.test(original) === unfinished.test(text) && negative.test(original) === negative.test(text);
 }
+/** The union stores each original citation once. The label on each line gives the
+ * exact positions for that observation, including shared or non-consecutive sources. */
+function citationLabel(ids, union) {
+    const positions = ids.map(id => union.indexOf(id) + 1);
+    const ranges = [];
+    for (let i = 0; i < positions.length; i++) {
+        const start = positions[i];
+        while (i + 1 < positions.length && positions[i + 1] === positions[i] + 1)
+            i++;
+        ranges.push(start === positions[i] ? String(start) : start + '-' + positions[i]);
+    }
+    return ranges.join(',');
+}
 /** Pack only independent observations. Each prefix and its citation stay
  * in the same position. A repeated suffix is recorded verbatim once for the whole list. */
 export function packObservations(previous, added, sources, budget) {
+    // Preserve chronology and never mix fresh observations with earlier records.
+    const prior = pack(previous.items, added, budget);
+    const updates = fits([...prior, ...added], budget) ? added : pack(added, prior, budget);
+    const items = [...prior, ...updates];
+    if (items.length > 64)
+        invalid('no space for additional items');
+    return fits(items, budget) ? validateSummary({ items }, sources, previous) : null;
+}
+function pack(rows, other, budget) {
     const linked = new Set();
-    for (const item of [...previous.items, ...added]) {
+    for (const item of [...rows, ...other]) {
         const targets = [...item.supersedes, ...item.resolves];
         if (targets.length)
             linked.add(item.id);
         for (const id of targets)
             linked.add(id);
     }
-    let retained = previous.items.slice();
+    let retained = rows.slice();
     const replacements = new Map();
     for (let i = 0; i < retained.length; i++) {
         const first = retained[i];
         if (first.kind !== 'observation' || linked.has(first.id) || first.text.startsWith('Separate observations in citation order:'))
             continue;
         const group = [first];
-        const citations = new Set(first.source_message_ids);
+        let citations = [...new Set(first.source_message_ids)];
         let suffix = first.text;
         let text = '';
         for (const next of retained.slice(i + 1, i + 32)) {
             if (next.kind !== first.kind || next.epistemic_status !== first.epistemic_status || linked.has(next.id) ||
-                next.text.startsWith('Separate observations in citation order:') || citations.size + next.source_message_ids.length > 32 ||
-                next.source_message_ids.some(id => citations.has(id)))
+                next.text.startsWith('Separate observations in citation order:'))
+                break;
+            const union = [...new Set([...citations, ...next.source_message_ids])];
+            if (union.length > 32)
                 break;
             let length = 0;
             while (length < Math.min(suffix.length, next.text.length) && suffix.at(-1 - length) === next.text.at(-1 - length))
@@ -145,31 +167,24 @@ export function packObservations(previous, added, sources, budget) {
             // Factor at a word boundary. Use whole rows if there is no substantial repeated suffix.
             const tail = suffix.replace(/^\S*\s*/u, '');
             const shared = tail.length >= 80 ? tail : '';
-            let offset = 0;
-            const lines = [...group, next].map(x => {
-                const start = offset + 1;
-                offset += x.source_message_ids.length;
-                const range = start === offset ? String(start) : start + '-' + offset;
-                return range + '. ' + x.text.slice(0, x.text.length - shared.length);
-            });
+            const lines = [...group, next].map(x => citationLabel(x.source_message_ids, union) + '. ' + x.text.slice(0, x.text.length - shared.length));
             const candidate = 'Separate observations in citation order:\n' + lines.join('\n') +
                 (shared ? '\nIdentical continuation of each observation:\n' + shared : '');
             if (candidate.length > 4000)
                 break;
             group.push(next);
-            for (const id of next.source_message_ids)
-                citations.add(id);
+            citations = union;
             text = candidate;
         }
         if (group.length < 2)
             continue;
-        replacements.set(first.id, { ...first, text, source_message_ids: group.flatMap(x => x.source_message_ids) });
+        replacements.set(first.id, { ...first, text, source_message_ids: citations });
         retained = [...retained.slice(0, i + 1), ...retained.slice(i + group.length)];
         const items = rewriteLinks(retained, replacements, []);
-        if (fits([...items, ...added], budget))
+        if (fits([...items, ...other], budget))
             break;
     }
-    return replacements.size ? validateSummary({ items: rewriteLinks(retained, replacements, []) }, sources, previous) : previous;
+    return replacements.size ? rewriteLinks(retained, replacements, []) : rows;
 }
 export function proposeEdits(text, previous) {
     const edits = Edits.parse(JSON.parse(text)).edits;
@@ -205,6 +220,12 @@ export function consolidate(review, changes, previous, added, sources, budget) {
         const items = rewriteLinks(previous.items, replaced, added);
         if (fits(items, budget))
             return validateSummary({ items }, sources, previous);
+        // Review individual records before packing, so neither the model nor a rewrite
+        // can alter the citation labels that the adapter generated.
+        const updates = items.slice(previous.items.length);
+        const packed = packObservations({ items: items.slice(0, previous.items.length) }, updates, sources, budget);
+        if (packed)
+            return validateSummary(packed, sources, previous);
     }
     return invalid('consolidation cannot fit');
 }
