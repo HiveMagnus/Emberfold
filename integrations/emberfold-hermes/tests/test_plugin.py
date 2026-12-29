@@ -1,3 +1,4 @@
+import hashlib
 import argparse
 import copy
 import importlib.util
@@ -821,6 +822,7 @@ class EngineTests(unittest.TestCase):
     def queue_rebuild(self, checkpoint):
         path = engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".rebuild.json")
         engine_module.private_json(path, {"expected_head": checkpoint["id"], "settings_sha256": engine_module.digest(self.engine.settings)})
+        return path
 
     def test_rebuild_keeps_covering_the_steps_of_a_turn_that_is_still_running(self):
         self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=2000)
@@ -850,6 +852,116 @@ class EngineTests(unittest.TestCase):
                 self.database.commit(active)
                 self.at_trigger(active)
                 self.assertEqual(engine_module.checkpoint_in(self.engine.compress(copy.deepcopy(active)))["generation"], again["generation"] + 1)
+
+    def desade_sized(self, rows):
+        """A 196,608-token window with the shipped reserve, on a request without tools."""
+        self.engine.settings.update(trigger_ratio=0.8, summary_max_tokens=4000, output_reserve_tokens=8192, protect_first_n=3, protect_last_n=20)
+        self.engine.protect_first_n, self.engine.protect_last_n = 3, 20
+        self.engine.update_model("synthetic", 196608)
+        self.engine.observe_request(session_id="session-1", request={"body": {"tools": []}}, max_tokens=8192)
+        self.llm.items_per_call = 2
+        self.database.commit(rows)
+
+    def returned(self, output):
+        messages = [engine_module.as_sent(message, False) for message in output]
+        return self.engine._run("count", {"messages": messages, "tools": []})["tokens"]
+
+    def test_the_reported_size_is_that_of_the_messages_returned(self):
+        # The core can fit a copy by shortening tool results. The conversation keeps the full results, so that size is not ours.
+        for name, steps, results, size, older, options, fits in (
+                ("steps can be summarized", 5, (0, 1), 295000, 0, {}, True),
+                ("steps can be summarized, forced", 5, (0, 1), 295000, 0, {"force": True}, True),
+                ("newest results alone are too large", 2, (0, 1), 295000, 0, {}, False),
+                ("newest results alone are too large, forced", 2, (0, 1), 295000, 0, {"force": True}, False),
+                ("parallel results alone are too large", 1, (0,), 620000, 0, {}, False),
+                ("older exchanges cannot free enough", 2, (0, 1), 295000, 4, {}, False),
+                ("nothing to summarize, fits", 1, (0,), 470000, 0, {}, True)):
+            with self.subTest(name):
+                self.setUp()
+                rows = [*turns(count=older), *self.long_turn(0, steps, request="Please inspect.")]
+                for index in results:
+                    rows[len(rows) - 2 * steps + 2 * index + 1]["content"] = "x" * size
+                if name.startswith("parallel"):
+                    rows[-2]["tool_calls"].append({"id": "second", "type": "function", "function": {"name": "read_file", "arguments": "{}"}})
+                    rows.append({"role": "tool", "message_uid": "second-result", "tool_call_id": "second", "content": "y" * 4000})
+                self.desade_sized(rows)
+                before = self.returned(rows)
+                limit = 196608 - 8192 - self.engine.settings["safety_tokens"]
+                output = self.engine.compress(copy.deepcopy(rows), current_tokens=before, **options)
+                self.assertAlmostEqual(self.engine.last_result["tokens"], self.returned(output), delta=8)
+                self.assertEqual(self.returned(output) <= limit, fits)
+                self.assertEqual(self.engine._last_compress_aborted, not fits)
+                self.assertEqual(self.engine._last_compression_made_progress, output != rows)
+                if not fits:
+                    self.assertEqual(output, rows)
+                    self.assertEqual(self.engine.last_error, "CONTEXT_BUDGET_EXCEEDED")
+                    self.assertIn(engine_module.OVER_BUDGET, self.engine.last_result["limitations"])
+                    self.assertEqual(self.engine._last_summary_error, engine_module.OVER_BUDGET)
+                    self.assertGreater(self.engine._unchanged_passes, 0)
+
+    def test_a_protected_passage_and_repeated_rebuilds_keep_every_source_recallable(self):
+        for older in (0, 1, 4):
+            with self.subTest(older=older):
+                self.setUp()
+                active = [*turns(count=older), *self.long_turn(0, 40, request="Long request.")]
+                self.desade_sized(active)
+                stored = {row["message_uid"]: copy.deepcopy(row) for row in active}
+                self.at_trigger(active)
+                active = self.adopt(self.engine.compress(copy.deepcopy(active)))
+                covered = set(engine_module.checkpoint_in(active)["source_message_ids"])
+                source = next(row for row in stored.values() if row["role"] == "tool" and row["message_uid"] in covered)
+                text = source["content"][:24]
+                span = {"message_id": source["message_uid"], "source_sha256": hashlib.sha256(source["content"].encode()).hexdigest(),
+                        "start": 0, "end": 24, "text": text}
+                engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".protected.json"), [span])
+                for generation in range(3):
+                    intent = self.queue_rebuild(engine_module.checkpoint_in(active))
+                    output = self.engine.compress(copy.deepcopy(active), force=True)
+                    self.assertNotEqual(engine_module.checkpoint_in(output)["id"], engine_module.checkpoint_in(active)["id"])
+                    self.assertTrue(intent.exists())
+                    active = self.adopt(output)
+                    self.assertFalse(intent.exists())
+                    self.assertEqual(self.hermes_joined(active), active)
+                    checkpoint = engine_module.checkpoint_in(active)
+                    self.assertIn(span, checkpoint["protected"])
+                    self.assertIn(text, active[0]["content"])
+                    self.assertLessEqual(covered, set(checkpoint["source_message_ids"]))
+                    covered = set(checkpoint["source_message_ids"])
+                    self.assertLessEqual(set(stored), covered | {row["message_uid"] for row in active})
+                    rows = self.long_turn(1000 * (generation + 1), 2)
+                    stored.update({row["message_uid"]: copy.deepcopy(row) for row in rows})
+                    active.extend(rows)
+                    self.database.commit(active)
+                wanted = sorted(covered)
+                for start in range(0, len(wanted), 12):
+                    recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": wanted[start:start + 12]}))
+                    self.assertEqual(recalled["messages"], [stored[identity] for identity in wanted[start:start + 12]])
+
+    def test_a_result_that_would_lose_sources_is_refused_and_the_rebuild_stays_queued(self):
+        active = self.long_turn(0, 40, request="Long request.")
+        self.desade_sized(active)
+        self.at_trigger(active)
+        active = self.adopt(self.engine.compress(copy.deepcopy(active)))
+        head = engine_module.checkpoint_in(active)
+        intent = self.queue_rebuild(head)
+        original = self.engine._run
+
+        def lossy(operation, payload, **options):
+            result = original(operation, payload, **options)
+            if operation == "rebuild":
+                result["candidate_checkpoint"]["source_message_ids"] = result["candidate_checkpoint"]["source_message_ids"][2:]
+            return result
+
+        def nothing(operation, payload, **options):
+            result = original(operation, payload, **options)
+            return {**result, "candidate_checkpoint": None} if operation == "rebuild" else result
+
+        for run, code in ((lossy, "SOURCE_COVERAGE_LOST"), (nothing, "REBUILD_INCOMPLETE")):
+            with self.subTest(code), patch.object(self.engine, "_run", side_effect=run), self.assertRaisesRegex(protocol.EmberfoldError, code):
+                self.engine.compress(copy.deepcopy(active), force=True)
+            self.assertTrue(intent.exists())
+            self.assertFalse(self.engine._last_compression_made_progress)
+            self.assertEqual(engine_module.checkpoint_in(self.database.active), head)
 
     def test_time_spent_compacting_is_totalled_without_content(self):
         messages = self.initial()

@@ -8,9 +8,12 @@
   the longest pass and the tokens freed.
 - Keep a rebuilt checkpoint complete. After part of a running turn was summarized, `rebuild`
   dropped those steps from the checkpoint and the conversation. Hermes still stores the originals.
-- Report the right token count. After part of a turn was summarized, equal replies could get each
-  other's reasoning, so the count was too low. A pass that could not reach the summarizer
-  reported the count of an earlier pass.
+- Refuse a new checkpoint that would lose sources of the previous one, and keep the rebuild queued.
+- Report the size of the messages actually returned. When the newest tool results alone exceeded the limit,
+  the plugin returned the request unchanged and reported the size of a shortened copy. It now reports the
+  real size and tells Hermes why it could not compact.
+- Count replayed reasoning correctly after part of a turn was summarized. Equal replies could get each
+  other's reasoning. A pass that could not reach the summarizer reported the count of an earlier pass.
 - Recall a message whose reasoning alone exceeds the output limit. The result leaves out the reasoning.
 
 ## Hermes Plugin 0.2.9 - 2026-12-28

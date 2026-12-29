@@ -27,6 +27,7 @@ OPENING_TEXT_LIMIT = 4000
 STEP_REQUEST_LIMIT = 1200
 SHORTEST_TAIL = 6  # Messages kept when the turn would otherwise stop.
 TIMED_SESSIONS = 100
+OVER_BUDGET = "the newest messages and protected content alone exceed the safe input limit"
 REASONING_KEYS = {"reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items"}
 MEDIA_TOKENS = 1500  # Hermes's own flat cost for one image.
 MEDIA_PARTS = {"image_url": "image", "input_image": "image", "image": "image", "audio": "audio", "input_audio": "audio",
@@ -833,7 +834,8 @@ class EmberfoldEngine(ContextEngine):
             self._summary_usage = {"calls": 0}
             self._summary_seconds = 0.0
             self._token_limitations = set()
-            self._last_compression_made_progress = False
+            self._last_compression_made_progress = self._last_compress_aborted = False
+            self._last_summary_error = None
             outcome = "failed"
             try:
                 if self._detached and not force:
@@ -871,16 +873,28 @@ class EmberfoldEngine(ContextEngine):
                 result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning, handoff=sent, plan=plan)
                 candidate = result["candidate_checkpoint"]
                 if not candidate:
-                    self.last_result = {"compacted": False, "tokens": result["tokens"]["input_tokens"],
-                                        "token_method": result["tokens"]["method"],
-                                        "limitations": sorted(self._token_limitations | set(result["limitations"]))}
-                    self.last_error = None
-                    outcome = "unchanged"
+                    if intent:
+                        raise EmberfoldError("REBUILD_INCOMPLETE: no rebuilt checkpoint was produced")
+                    # These messages go back as they came. The core may have measured a copy with shortened tool results.
+                    tokens = result.get("tokens_before", result["tokens"]["input_tokens"])
+                    over = tokens > result["tokens"]["max_input_tokens"]
+                    self.last_result = {"compacted": False, "tokens": tokens, "token_method": result["tokens"]["method"],
+                                        "limitations": sorted(self._token_limitations | set(result["limitations"]) | ({OVER_BUDGET} if over else set()))}
+                    self.last_error = "CONTEXT_BUDGET_EXCEEDED" if over else None
+                    outcome = "failed" if over else "unchanged"
+                    if over:
+                        # Hermes shows this reason, keeps every message and does not count the pass as progress.
+                        self._last_compress_aborted, self._last_summary_error = True, OVER_BUDGET
                     self._defer_retry(current_tokens)
                     return messages
                 if set(candidate["source_message_ids"]) & set(pending):
                     raise EmberfoldError("CURRENT_REQUEST_SUMMARIZED: pending messages cannot become historical sources")
                 retained = set(message["id"] for message in [*request["history"], *request["current"]]) - set(candidate["source_message_ids"])
+                # Sources of the previous checkpoint left the conversation. They must stay covered or come back.
+                previous = request["checkpoint"]
+                if previous and set(previous["source_message_ids"]) - set(candidate["source_message_ids"]) - {
+                        message_id(message) for message in live if message_id(message) in retained}:
+                    raise EmberfoldError("SOURCE_COVERAGE_LOST: the new checkpoint would drop earlier sources")
                 record = WARNING + MARKER + canonical({"version": 1, "checkpoint": candidate,
                          "adapter_policy_sha256": digest(self.settings), "rebuild_from": before_head if intent else None})
                 # One message: Hermes joins adjacent assistant messages when it loads a session.
