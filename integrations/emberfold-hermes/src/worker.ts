@@ -248,7 +248,7 @@ function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reaso
   // Removing an exchange also removes its reasoning from the request. The summarizer
   // never reads that reasoning, so it does not count toward a single summary batch.
   const sizeById = new Map([...request.history, ...request.current].map(message => [message.id, Buffer.byteLength(canonical(message)) +
-    (oneBatch ? 0 : Buffer.byteLength(reasoning[message.id] ?? '') - SourceIdBytes)]));
+    (oneBatch ? 0 : Buffer.byteLength(reasoning[message.id] ?? '')) - (longTurn ? SourceIdBytes : 0)]));
   const size = (ids: string[]): number => ids.reduce((sum, id) => sum + (sizeById.get(id) ?? 0), 0);
   const { older, recent } = wholeExchanges(request);
   const groupByFirst = new Map(groups.map(group => [group.first_id, group]));
@@ -277,7 +277,7 @@ function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reaso
   // A manual request keeps recent work whole while older exchanges remain.
   if (!(oneBatch && older.length)) {
     if (running) takeSteps(running.steps);
-    for (const exchange of recent) takeExchange(exchange, true);
+    for (const exchange of recent) takeExchange(exchange, longTurn);
     for (const group of partial) takeSteps(group.steps);
     // The kept tail gives way only when the turn would otherwise stop: the request no longer fits, or Hermes allows no other pass.
     if (!preflight.fits || finalPass) for (const group of [...running ? [running] : [], ...partial]) takeSteps(group.last_resort);

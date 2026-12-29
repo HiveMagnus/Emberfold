@@ -87,7 +87,8 @@ turn's request stays word for word, and so do the newest messages within `protec
 If that is still not enough, the recent exchanges are summarized too. One very long turn
 can therefore be compacted as often as it needs.
 
-A turn that uses tools is compacted to about 82% of the trigger, so it pauses less often.
+A turn that already uses tools is compacted to about 82% of the trigger, so it pauses less
+often. Compaction at the start of a turn frees less, as before.
 A very long exchange gives up only the steps needed to get there. The messages within
 `protect_last_n` give way only when the turn would otherwise stop: the request no longer
 fits, or Hermes allows no other pass. The newest messages, up to six, stay even then.
