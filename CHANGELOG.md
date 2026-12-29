@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Compact a long turn to about 82% of the trigger instead of just under it, so it pauses less often.
+  The newest messages within `protect_last_n` stay exact unless the turn would otherwise stop.
+- Report the time spent compacting in `hermes emberfold status --json`: passes, total and summarizer time,
+  the longest pass and the tokens freed.
+- Keep a rebuilt checkpoint complete. After part of a running turn was summarized, `rebuild`
+  dropped those steps from the checkpoint and the conversation. Hermes still stores the originals.
+- Report the right token count. After part of a turn was summarized, equal replies could get each
+  other's reasoning, so the count was too low. A pass that could not reach the summarizer
+  reported the count of an earlier pass.
+- Recall a message whose reasoning alone exceeds the output limit. The result leaves out the reasoning.
+
 ## Hermes Plugin 0.2.9 - 2026-12-28
 
 - Compact a long turn while it is still running. Only finished exchanges could be summarized,

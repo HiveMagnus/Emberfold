@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .engine import (EmberfoldEngine, PLUGIN, TASK, auxiliary_route, canonical, checkpoint_in,
                      data_path, digest, home_path, load_protections, measured_tokens, normalize, private_json,
-                     process_start, read_config, settings_from)
+                     process_start, read_config, read_time, settings_from)
 from .protocol import EmberfoldError, ROOT, node_path
 
 
@@ -112,6 +112,7 @@ def status(ctx):
         pass
     result.update({"active": active, "healthy": result["configured"] and active and not result["errors"] and not proof.get("last_error"),
                    "runtime": proof, "last_compaction": attempt,
+                   "compaction_time": {name: value for name, value in read_time().items() if name in {"since", "all"}},
                    "activation_note": "Requires a real session in the current running Hermes process"})
     return result
 
