@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## Hermes Plugin 0.3.0 - 2026-12-29
+
+- On Hermes hosts with structured output, update existing summaries with new evidence.
+  Emberfold carries forward unchanged items and expands short, temporary citations
+  to the original message IDs before validation.
+- Check the whole update against the summary budget. Pack independent observations
+  without discarding text. If more space is needed, verify proposed shorter versions of
+  earlier items before accepting them. Refuse updates that still cannot fit.
+- Keep the checkpoint format, policy digest and exact Emberfold 0.11.3 dependency.
+  Existing sessions need no migration. Rebuilds still read the original sources.
+
 ## Hermes Plugin 0.2.11 - 2026-12-29
 
 - Count the tool results and messages Hermes sends when they differ from the stored

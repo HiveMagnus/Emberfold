@@ -11,7 +11,7 @@ Use a configured Hermes installation with the context-engine and plugin LLM
 interfaces. The first verified runtime is Hermes `cabaf053b5b42885a9b11827925473748e54b090`.
 Install Node `^24.22.3` or `^26.13.1`. No root privileges or Docker are required.
 Replace `RELEASE_COMMIT` with the full commit in the installation command published
-with [plugin 0.2.11](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.11).
+with [plugin 0.3.0](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.3.0).
 
 ```bash
 hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref RELEASE_COMMIT --enable
@@ -19,7 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This pins [plugin 0.2.11](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.2.11),
+This pins [plugin 0.3.0](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.3.0),
 which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
@@ -107,11 +107,36 @@ When Hermes's own estimate exceeds its hard window, Emberfold attempts to
 reduce the request even if its rendered measurement fits. This allows the
 request to pass Hermes's preflight guard on a subsequent check.
 
-When a valid model summary exceeds its budget, Emberfold keeps complete items
-and their relationship targets together. A compaction can keep
-supported items from a batch that also contains unsupported citations or
-relationships. A summary with no usable new item is still rejected. The checkpoint still resolves back to retained original
-messages, including passages omitted from the visible summary.
+### Incremental summaries
+
+On hosts with structured output, the first summary uses the full schema. For later
+batches the model sees earlier facts and relationships and returns only new items,
+corrections and reported resolutions. Emberfold reuses prior items locally. Temporary
+source references apply to one batch only. The worker expands them to the original
+IDs and validates citations, item identities and relationships before publication.
+Hosts with a system prompt parameter receive the historical-data rules there. The
+structured client adds the schema once. The plugin changes no model sampling settings.
+
+When the merged update exceeds the budget, the worker first packs consecutive,
+independent observations of the same epistemic status in citation order. Each line
+identifies its range of citations, and linked items stay separate.
+An identical suffix can appear once for the group. If needed, the model can then
+propose shorter prose for earlier items. The worker checks literals and status markers
+and requests a separate review of the proposed changes. Only reviewed edits can be
+used. It assigns fresh identities to changed bodies and updates dependent links.
+Citations, protected text and metadata stay under host control. Model review cannot
+guarantee that paraphrases preserve every nuance.
+
+The worker never trims an incremental update to fit. If validation fails or the
+complete update cannot fit, automatic compaction keeps a fitting transcript unchanged.
+Manual compaction reports the failure. All calls share the operation deadline.
+The summarizer usage in the last successful result includes counts of incremental,
+consolidation and review calls when used.
+
+Rebuilds and hosts without structured output use full summaries. The full-summary
+path can fit intact items with their relationship targets and filter unsupported
+citations and dependent items. Source recovery still depends on the retained originals.
+
 Summarization uses bounded previews of long tool outputs and arguments.
 Exact tool calls and results remain available through Emberfold recall. A recall over its
 output limit leaves out the model's reasoning and says so.

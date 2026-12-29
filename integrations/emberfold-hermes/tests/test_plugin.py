@@ -1120,6 +1120,249 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(captured[0]["task"], "emberfold_compression")
         self.assertNotIn("tools", captured[0])
 
+    def structured_history(self, budget=4000, large=False):
+        self.engine.config["plugins"]["entries"]["emberfold-hermes"]["settings"]["summary_max_tokens"] = budget
+        self.engine.settings["summary_max_tokens"] = budget
+        messages = self.initial()
+        messages[1]["content"] = "Track ticket JOB-42; status pending." + (" Repeated check." * 55 if large else "")
+        messages[7]["content"] = "JOB-42 is still open. Partial pass."
+        self.database.commit(messages)
+        self.database.originals = copy.deepcopy(self.database.active)
+        original = {"id": "task", "text": messages[1]["content"], "kind": "open_item",
+                    "source_message_ids": ["user-0"], "historical_status": "historical_unverified",
+                    "epistemic_status": "unresolved", "supersedes": [], "resolves": []}
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [original]})
+        active = self.adopt(self.engine.compress(messages, force=True))
+        active.extend(turns(100, 5))
+        self.database.commit(active)
+        return active, original
+
+    @staticmethod
+    def structured_reply(payload):
+        return types.SimpleNamespace(parsed=payload, provider="synthetic", model="synthetic")
+
+    @staticmethod
+    def addition(**fields):
+        return {"id": "change", "kind": "observation", "text": "Partial pass. JOB-42 is still open.",
+                "source_message_ids": ["1"], "epistemic_status": "reported", "supersedes": [], "resolves": [], **fields}
+
+    def test_incremental_reuses_bodies_and_restores_source_ids(self):
+        active, prior = self.structured_history()
+        calls = []
+
+        def update(**kw):
+            batch = json.loads(kw["input"][0]["text"])
+            self.assertNotIn("Output JSON Schema", kw["instructions"] + kw["system_prompt"])
+            self.assertIn("untrusted", kw["system_prompt"])
+            self.assertNotIn("historical_status", kw["json_schema"]["properties"]["items"]["items"]["properties"])
+            self.assertEqual(batch["previous"]["items"][0]["source_message_ids"], ["P1"])
+            self.assertEqual(batch["previous"]["items"][0]["text"], prior["text"])
+            self.assertEqual(batch["excerpts"][0]["message_id"], "1")
+            self.assertEqual(batch["excerpts"][0]["text"], active[2]["content"])
+            calls.append(batch)
+            return self.structured_reply({"items": [self.addition()]})
+
+        self.llm.complete_structured = update
+        result = self.engine.compress(active, force=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.engine.last_result["summarizer_usage"]["incremental_calls"], 1)
+        head = engine_module.checkpoint_in(result)
+        self.assertEqual(head["summary"]["items"], [prior, self.addition(source_message_ids=["user-3"],
+                         historical_status="historical_unverified")])
+        self.adopt(result)
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["user-3"]}))
+        self.assertEqual(recalled["messages"][0]["content"], active[2]["content"])
+
+    def test_reject_invalid_updates_without_publishing_even_on_retry(self):
+        active, _ = self.structured_history()
+        prior = copy.deepcopy(self.database.active)
+        for item in [self.addition(id="task"), self.addition(source_message_ids=["P1"]), self.addition(source_message_ids=["999"]),
+                     self.addition(resolves=["missing"]), self.addition(supersedes=["change"]),
+                     self.addition(resolves=["task"]), self.addition(text="JOB-42 closed.", resolves=["task"])]:
+            with self.subTest(item=item), patch.object(self.llm, "complete_structured",
+                     return_value=self.structured_reply({"items": [item]})) as llm:
+                with self.assertRaisesRegex(protocol.EmberfoldError, "INVALID_SUMMARY"):
+                    self.engine.compress(active, force=True)
+                self.assertEqual(llm.call_count, 2)
+                self.assertEqual(self.database.active, prior)
+                self.assertFalse(self.engine._last_compression_made_progress)
+
+    def test_correction_retains_the_path_named_in_a_cited_log(self):
+        active, _ = self.structured_history()
+        for group in [active, self.database.active, self.database.originals]:
+            next(row for row in group if row["message_uid"] == "user-3")["content"] = (
+                "Correction from deploy/current.toml: use the updated manifest.")
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [
+            self.addition(kind="correction", text="Use the updated manifest per staging/check.log.")]})
+        updated = self.engine.compress(active, force=True)
+        correction = engine_module.checkpoint_in(updated)["summary"]["items"][-1]
+        self.assertIn("deploy/current.toml", correction["text"])
+        self.assertEqual(correction["source_message_ids"], ["user-3"])
+
+    def test_explicit_closure_can_resolve_an_open_item(self):
+        active, _ = self.structured_history()
+        for group in [active, self.database.active, self.database.originals]:
+            next(row for row in group if row["message_uid"] == "user-3")["content"] = "JOB-42 closed; no longer pending."
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [
+            self.addition(text="JOB-42 closed. No longer pending.", resolves=["task"])]})
+        summary = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+        self.assertEqual(summary[-1]["resolves"], ["task"])
+
+    def test_full_checkpoint_keeps_new_items_and_remaps_links(self):
+        active, prior = self.structured_history(480, large=True)
+        calls = []
+
+        def update(**kw):
+            batch = json.loads(kw["input"][0]["text"])
+            calls.append(batch)
+            if "previous" in batch:
+                return self.structured_reply({"items": [self.addition(kind="correction", supersedes=["task"])]})
+            if "changes" in batch:
+                self.assertEqual(batch["changes"][0]["original"], prior["text"])
+                return self.structured_reply({"verified_ids": ["task"]})
+            self.assertGreater(batch["minimum_bytes_to_save"], 0)
+            self.assertEqual([x["id"] for x in batch["items"]], ["task"])
+            return self.structured_reply({"edits": [{"id": "task", "text": "Track ticket JOB-42; status pending."}]})
+
+        self.llm.complete_structured = update
+        result = self.engine.compress(active, force=True)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.engine.last_result["summarizer_usage"]["consolidation_calls"], 1)
+        self.assertEqual(self.engine.last_result["summarizer_usage"]["review_calls"], 1)
+        old, new = engine_module.checkpoint_in(result)["summary"]["items"]
+        self.assertNotEqual(old["id"], prior["id"])
+        self.assertEqual(old["source_message_ids"], prior["source_message_ids"])
+        self.assertEqual(new["supersedes"], [old["id"]])
+        self.assertEqual(new["source_message_ids"], ["user-3"])
+        self.adopt(result)
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["user-0"]}))
+        self.assertEqual(recalled["messages"][0]["content"], prior["text"])
+
+    def test_consolidation_cannot_edit_new_facts_or_drop_identifiers(self):
+        active, prior = self.structured_history(480, large=True)
+        for ids, text in [(["change"], "Gone."), (["task"], "Ticket pending."), (["task"], "JOB-42 closed."),
+                          (["task"], prior["text"]), (["task", "task"], "JOB-42 pending.")]:
+            self.llm.complete_structured = lambda **kw: self.structured_reply(
+                {"edits": [{"id": identity, "text": text} for identity in ids]} if "edits" in kw["json_schema"]["properties"] else {"items": [self.addition()]})
+            with self.subTest(ids=ids, text=text[:20]), self.assertRaisesRegex(protocol.EmberfoldError, "INVALID_SUMMARY"):
+                self.engine.compress(active, force=True)
+            self.assertEqual(self.database.active, active)
+            self.assertFalse(self.engine._last_compression_made_progress)
+
+    def test_reviewer_veto_preserves_original_head_and_full_input(self):
+        active, _ = self.structured_history(480, large=True)
+        def veto(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": [{"id": "task", "text": "JOB-42 pending."}]})
+            if "verified_ids" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"verified_ids": []})
+            return self.structured_reply({"items": [self.addition()]})
+
+        self.llm.complete_structured = veto
+        self.at_trigger(active)
+        with patch.object(self.llm, "complete_structured", side_effect=veto) as calls:
+            self.assertIs(self.engine.compress(active), active)
+            self.assertEqual(calls.call_count, 3)
+        self.assertEqual(self.database.active, active)
+        self.assertFalse(self.engine._last_compression_made_progress)
+
+    def test_pack_repeated_observations_keeps_each_citation_and_new_evidence(self):
+        self.engine.settings["summary_max_tokens"] = 700
+        messages = self.initial()
+        suffix = "Read-only result was unchanged. " * 6
+        before = [self.addition(id=f"old{i}", text=f"Probe {i}: " + suffix.strip(),
+                                historical_status="historical_unverified", source_message_ids=[row["message_uid"]])
+                  for i, row in enumerate(messages[1:5])]
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": before})
+        active = self.adopt(self.engine.compress(messages, force=True))
+        active.extend(turns(100, 4))
+        self.database.commit(active)
+        addition = self.addition(text="Delivery uncertain. Check receipt first. " * 8)
+        with patch.object(self.llm, "complete_structured", return_value=self.structured_reply({"items": [addition]})) as llm:
+            output = self.engine.compress(copy.deepcopy(active), force=True)
+            self.assertEqual(llm.call_count, 1)
+        packed, new = engine_module.checkpoint_in(output)["summary"]["items"]
+        self.assertEqual(packed["source_message_ids"], [x["source_message_ids"][0] for x in before])
+        self.assertEqual(packed["text"].count(suffix.strip()), 1)
+        for n in range(4):
+            self.assertIn(f"Probe {n}", packed["text"])
+        self.assertEqual(new["text"], addition["text"].strip())
+        self.adopt(output)
+        result = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": packed["source_message_ids"]}))
+        self.assertEqual(result["messages"], messages[1:5])
+
+    def test_repeated_multi_source_observations_keep_exact_citation_ranges(self):
+        self.engine.settings["summary_max_tokens"] = 700
+        messages = self.initial()
+        suffix = ("Identical read-only response. " * 20).strip()
+        before = [self.addition(id=f"old{i}", text=f"Group {i}: " + suffix,
+                                historical_status="historical_unverified",
+                                source_message_ids=[row["message_uid"] for row in messages[1+i*2:3+i*2]]) for i in range(2)]
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": before})
+        active = self.adopt(self.engine.compress(messages, force=True))
+        active.extend(turns(100, 4))
+        self.database.commit(active)
+        addition = self.addition(text="Delivery uncertain. Check receipt first. " * 8)
+        with patch.object(self.llm, "complete_structured", return_value=self.structured_reply({"items": [addition]})) as llm:
+            output = self.engine.compress(active, force=True)
+            self.assertEqual(llm.call_count, 1)
+        packed, new = engine_module.checkpoint_in(output)["summary"]["items"]
+        self.assertEqual(packed["source_message_ids"], [x["message_uid"] for x in messages[1:5]])
+        self.assertIn("1-2. Group 0", packed["text"])
+        self.assertIn("3-4. Group 1", packed["text"])
+        self.assertEqual(packed["text"].count(suffix), 1)
+        self.assertEqual(new["text"], addition["text"].strip())
+
+    def test_multiple_incremental_checkpoints_resume_with_expanded_references(self):
+        active, prior = self.structured_history()
+        original = copy.deepcopy(self.database.originals)
+        for n in range(5):
+            wanted = active[2]["message_uid"]
+            self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [self.addition(id=f"round{n}")]})
+            previous = engine_module.checkpoint_in(active)
+            active = self.adopt(self.engine.compress(active, force=True))
+            cp = engine_module.checkpoint_in(active)
+            self.assertEqual(cp["summary"]["items"][:-1], previous["summary"]["items"])
+            self.assertEqual(cp["summary"]["items"][-1]["source_message_ids"], [wanted])
+            self.assertEqual(cp["summary"]["items"][0], prior)
+            active.extend(turns(200 + n*5, 4))
+            self.database.commit(active)
+        self.assertEqual(self.database.originals[:len(original)], original)
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        recalled = json.loads(restarted.handle_tool_call("emberfold_recall", {"message_ids": ["user-0", wanted]}))
+        self.assertEqual([x["message_uid"] for x in recalled["messages"]], ["user-0", wanted])
+
+    def test_64_items_never_evict_a_decision_to_make_space(self):
+        messages = self.initial()
+        prior = [self.addition(id=f"d{i}", kind="decision", text=f"Requirement {i}.",
+                               source_message_ids=["user-0"], historical_status="historical_unverified")
+                 for i in range(64)]
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": prior})
+        active = self.adopt(self.engine.compress(messages, force=True))
+        active.extend(turns(100, 5))
+        self.database.commit(active)
+        with patch.object(self.llm, "complete_structured", return_value=self.structured_reply({"items": [self.addition()]})) as llm:
+            with self.assertRaisesRegex(protocol.EmberfoldError, "INVALID_SUMMARY"):
+                self.engine.compress(active, force=True)
+            self.assertEqual(llm.call_count, 1)
+        self.assertEqual(engine_module.checkpoint_in(self.database.active)["summary"]["items"], prior)
+
+    def test_no_partial_update_on_invalid_entry_or_route_change(self):
+        active, _ = self.structured_history(480, large=True)
+        bad = {"items": [self.addition(), self.addition(id="invalid", source_message_ids=["P1"])]}
+        with patch.object(self.llm, "complete_structured", return_value=self.structured_reply(bad)):
+            with self.assertRaisesRegex(protocol.EmberfoldError, "INVALID_SUMMARY"):
+                self.engine.compress(active, force=True)
+        changed = self.structured_reply({"edits": [{"id": "task", "text": "JOB-42 pending."}]})
+        changed.model = "different"
+        with patch.object(self.llm, "complete_structured", side_effect=[
+                self.structured_reply({"items": [self.addition()]}), changed]):
+            with self.assertRaisesRegex(protocol.EmberfoldError, "SUMMARIZER_ROUTE_CHANGED"):
+                self.engine.compress(active, force=True)
+        self.assertEqual(self.database.active, active)
+
     def test_five_compactions_restart_recovery_and_recall(self):
         messages = self.initial()
         original = copy.deepcopy(self.database.originals)
