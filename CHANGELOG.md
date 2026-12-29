@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## Hermes Plugin 0.2.10 - 2026-12-28
+
 - Compact a long turn to about 82% of the trigger instead of just under it, so it pauses less often.
   The newest messages within `protect_last_n` stay exact unless the turn would otherwise stop.
 - Report the time spent compacting in `hermes emberfold status --json`: passes, total and summarizer time,
