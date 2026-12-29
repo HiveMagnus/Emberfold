@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## Hermes Plugin 0.3.1 - 2026-12-29
+
+- Resume checkpoints when Hermes removes memory-context markers during transcript
+  loading. Match the exact host projection and stable message identity, validate
+  the original committed checkpoint, and count the text the model receives.
+  Existing sessions need no migration.
+
 ## Hermes Plugin 0.3.0 - 2026-12-29
 
 - On Hermes hosts with structured output, update existing summaries with new evidence.

@@ -282,6 +282,23 @@ def same_record(stored, sent):
         return False
 
 
+def projected_record(stored, sent):
+    """Match the host's exact read projection of an identified, committed checkpoint.
+    Sanitization can remove text inside JSON. Never parse that view as the stored record."""
+    if not all(isinstance(text, str) and text.startswith(WARNING + MARKER) for text in (stored, sent)):
+        return None
+    try:
+        from session_rules.turns import sanitize_context
+    except ImportError:
+        return None
+    if sanitize_context(stored).strip() != sent:
+        return None
+    try:
+        return sanitize_context(split_handoff(stored)[0]).strip()
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise EmberfoldError("CHECKPOINT_INVALID: malformed stored handoff") from None
+
+
 def checkpoint_in(messages):
     handoff = handoff_in(messages)
     return handoff["checkpoint"] if handoff else None
@@ -747,12 +764,24 @@ class EmberfoldEngine(ContextEngine):
         committed = {message.get("message_uid"): message for message in active
                      if message.get("message_uid") and message.get("_compressed_summary")}
         messages = copy.deepcopy(messages)
+        sent_record = None
         for message in messages:
             source = committed.get(message.get("message_uid"))
-            if source and (source.get("content") == message.get("content") or
-                           same_record(source.get("content"), message.get("content"))):
+            if not source or source.get("role") != "assistant" or message.get("role") != "assistant":
+                continue
+            stored, sent = source.get("content"), message.get("content")
+            if stored == sent or same_record(stored, sent):
                 message["_compressed_summary"] = True
+            elif (record := projected_record(stored, sent)) is not None:
+                # Only this private copy is restored. Validate the original digest and
+                # namespace as usual, but budget the sanitized record Hermes actually sent.
+                message["_compressed_summary"] = True
+                message["content"] = stored
+                sent_record = record
         handoff = handoff_in(messages)
+        if handoff and sent_record is None:
+            sent_record = next(split_handoff(row["content"])[0] for row in messages
+                               if row.get("_compressed_summary") and str(row.get("content") or "").startswith(WARNING + MARKER))
         checkpoint = handoff["checkpoint"] if handoff else None
         if checkpoint and checkpoint["namespace"] != self.namespace:
             raise EmberfoldError("CHECKPOINT_INVALID: conversation mismatch")
@@ -854,7 +883,7 @@ class EmberfoldEngine(ContextEngine):
             sent = as_sent(message, False)
             if isinstance(sent["content"], (str, type(None))) and sent != {k: v for k, v in source.items() if k != "id"}:
                 projection[source["id"]] = sent
-        return request, live, tools, pending, reasoning, {"groups": partial, "split": split,
+        return request, live, tools, pending, reasoning, {"groups": partial, "split": split, "handoff": sent_record,
                                                         "structured": callable(getattr(self.llm, "complete_structured", None)),
                                                         "projection": projection, "final_pass": self._unchanged_passes >= 2}
 
@@ -898,11 +927,7 @@ class EmberfoldEngine(ContextEngine):
                 if intent and (intent.get("expected_head") != before_head or intent.get("settings_sha256") != digest(self.settings)):
                     raise EmberfoldError("REBUILD_STALE: inspect the current head and queue a new rebuild")
                 self._focus_topic = str(focus_topic or "")[:2000]
-                # The stored handoff also carries source IDs and digests, so it is larger than the summary the core renders.
-                # The core renders the exact passages itself.
-                sent = next((split_handoff(message["content"])[0] for message in messages if request["checkpoint"] and message.get("role") == "assistant"
-                             and str(message.get("content") or "").startswith(WARNING + MARKER)), None)
-                result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning, handoff=sent, plan=plan)
+                result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning, handoff=plan.pop("handoff"), plan=plan)
                 candidate = result["candidate_checkpoint"]
                 before, before_method = result.get("tokens_before"), result.get("tokens", {}).get("method")
                 if not candidate:
