@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## Hermes Plugin 0.2.11 - 2026-12-29
+
+- Count the tool results and messages Hermes sends when they differ from the stored
+  originals. Keep the originals for summaries, checkpoint validation and exact recall.
+- Include the checkpoint and projected messages in fallback estimates when no tokenizer
+  is available. Preserve the measured input size when automatic compaction cannot fit.
+- Recover from corrupted timing counters without interrupting compaction.
+
 ## Hermes Plugin 0.2.10 - 2026-12-28
 
 - Compact a long turn to about 82% of the trigger instead of just under it, so it pauses less often.

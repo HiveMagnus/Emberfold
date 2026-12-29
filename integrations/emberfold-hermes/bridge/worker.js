@@ -35,6 +35,9 @@ const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['pre
     focus: z.string().max(2000).default(''),
     /** Reasoning text Hermes replays, by message ID. It affects token counts only, never sources, summaries or digests. */
     reasoning: z.record(z.string(), z.string()).default({}),
+    /** Only differences from the original source rows. These never enter the summarizer. */
+    projection: z.record(z.string(), z.object({ role: z.enum(['user', 'assistant', 'tool']), content: z.string().nullable(),
+        tool_call_id: z.string().optional(), tool_calls: z.array(z.record(z.string(), z.unknown())).optional() }).strict()).default({}),
     /** The current checkpoint message exactly as Hermes sends it. Like reasoning, it affects token counts only. */
     handoff: z.string().nullable().default(null),
     /** Live exchanges with their finished steps, for freeing part of an exchange. `last_resort` also reaches into the kept tail. */
@@ -137,25 +140,31 @@ function supportedItems(candidate, previous, sources) {
  * matched by position among the messages that can be rendered: those the checkpoint does not cover, less the chosen ones
  * once they are summarized.
  */
-function sentMessages(request, reasoning, handoff, rebuild) {
-    if (!request || !Object.keys(reasoning).length && handoff === null)
+function sentMessages(request, reasoning, handoff, rebuild, projection) {
+    if (!request || !Object.keys(reasoning).length && handoff === null && !Object.keys(projection).length)
         return Object.assign((messages) => messages, { choose: () => undefined });
     const summary = handoff !== null && request.checkpoint ? '\n' + canonical(request.checkpoint.summary) : null;
     const covered = new Set(rebuild ? [] : request.checkpoint?.source_message_ids);
+    const projected = new Set(Object.keys(projection));
+    const match = (body) => body.role === 'assistant' || projected.size ? canonical(body) : null;
     const index = (window, without) => {
-        const texts = new Map();
+        const rows = new Map();
         for (const { id, ...body } of [...window.history, ...window.current]) {
-            if (body.role !== 'assistant' || covered.has(id) || without.has(id))
+            if (covered.has(id) || without.has(id))
                 continue;
-            const key = canonical(body);
-            texts.set(key, [...texts.get(key) ?? [], reasoning[id]]);
+            const key = match(body);
+            if (key === null)
+                continue;
+            if (!rows.has(key))
+                rows.set(key, []);
+            rows.get(key).push(id);
         }
-        return texts;
+        return rows;
     };
     let before = index(request, new Set());
     let after = before;
     const replay = (messages) => {
-        const keys = messages.map(message => message.role === 'assistant' ? canonical(message) : null);
+        const keys = messages.map(match);
         const present = new Map();
         for (const key of keys)
             if (key !== null)
@@ -170,9 +179,12 @@ function sentMessages(request, reasoning, handoff, rebuild) {
                 return message;
             const position = (used.get(key) ?? 0) + 1;
             used.set(key, position);
-            const texts = present.get(key) > (after.get(key)?.length ?? 0) ? before.get(key) : after.get(key);
-            const text = texts?.at(-position);
-            return text === undefined ? message : { ...message, reasoning_content: text };
+            const rows = present.get(key) > (after.get(key)?.length ?? 0) ? before.get(key) : after.get(key);
+            const id = rows?.at(-position);
+            if (id === undefined)
+                return message;
+            const body = projected.has(id) ? projection[id] : message;
+            return reasoning[id] === undefined ? body : { ...body, reasoning_content: reasoning[id] };
         }).reverse();
     };
     return Object.assign(replay, { choose: (window, chosen) => {
@@ -226,7 +238,7 @@ function wholeExchanges(request) {
  * Chooses what to summarize: older exchanges, then finished steps of the running turn, then recent exchanges. Returns the
  * request itself when the core's own choice applies, and null when too little can be freed to be worth a pass.
  */
-function compactionPlan(request, preflight, reasoning, replay, groups, finalPass) {
+function compactionPlan(request, preflight, reasoning, replay, groups, finalPass, projection) {
     const { input_tokens: measured, max_input_tokens: limit } = preflight.tokens;
     const threshold = limit * request.policy.trigger_ratio;
     const summarizerInput = request.policy.summarizer_input_tokens;
@@ -243,8 +255,12 @@ function compactionPlan(request, preflight, reasoning, replay, groups, finalPass
     const bytesPerToken = Buffer.byteLength(canonical([replay(preflight.messages), request.tools])) / measured;
     // Removing an exchange also removes its reasoning from the request. The summarizer
     // never reads that reasoning, so it does not count toward a single summary batch.
-    const sizeById = new Map([...request.history, ...request.current].map(message => [message.id, Buffer.byteLength(canonical(message)) +
-            (oneBatch ? 0 : Buffer.byteLength(reasoning[message.id] ?? '')) - (longTurn ? SourceIdBytes : 0)]));
+    const sizeById = new Map([...request.history, ...request.current].map(message => {
+        const id = message.id;
+        const body = !oneBatch && Object.hasOwn(projection, id) ? { ...projection[id], id } : message;
+        const bytes = Buffer.byteLength(canonical(body)) + (oneBatch ? 0 : Buffer.byteLength(reasoning[id] ?? ''));
+        return [id, bytes - (longTurn ? SourceIdBytes : 0)];
+    }));
     const size = (ids) => ids.reduce((sum, id) => sum + (sizeById.get(id) ?? 0), 0);
     const { older, recent } = wholeExchanges(request);
     const groupByFirst = new Map(groups.map(group => [group.first_id, group]));
@@ -323,13 +339,13 @@ function summaryPrompt(prompt, earlier, requests) {
         ...(evidence.some(excerpt => earlier.has(excerpt.message_id)) ? { chronology: 'Excerpts marked older_than_previous come from before the previous items. They never correct, supersede or reopen a previous item. Later messages may already have settled anything they leave open, so do not record their requests, questions or pending work as open items.' } : {}),
         ...(validation_error ? { validation_error: detail ?? 'The response failed summary validation.' } : {}) });
 }
-async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests) {
+async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests, projection) {
     if (payload.dry_run)
         return prepareContext(payload, adapters);
     const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
     const { input_tokens: measured, max_input_tokens: maxInput } = preflight.tokens;
     const threshold = maxInput * payload.policy.trigger_ratio;
-    const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass);
+    const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection);
     if (!plan)
         return { ...preflight, tokens_before: measured, limitations: ['Too little finished work can be summarized yet; messages were left unchanged.'] };
     const chosen = 'chosen' in plan;
@@ -358,6 +374,10 @@ async function prepare(payload, adapters, receivedSummary, reasoning, replay, gr
         }
     }
     catch (error) {
+        // The host estimate may predate the latest tool output. Keep the measured size when
+        // even the fallback cannot fit and Hermes must continue with the unchanged input.
+        if (!payload.force && !preflight.fits && error instanceof Error && error.message.startsWith('CONTEXT_BUDGET_EXCEEDED:'))
+            return { ...preflight, tokens_before: measured };
         const rejectedSummary = receivedSummary() && (error instanceof SyntaxError || error instanceof z.ZodError ||
             error instanceof Error && error.message.startsWith('INVALID_SUMMARY:'));
         if (!rejectedSummary)
@@ -409,9 +429,10 @@ async function main() {
                 '\nOutput JSON Schema: ' + JSON.stringify(summaryContract()) },
         { role: 'user', content: summaryPrompt(prompt, earlier, requests) }
     ];
-    const replay = sentMessages(preparation, request.reasoning, request.handoff, rebuilding);
+    const replay = sentMessages(preparation, request.reasoning, request.handoff, rebuilding, request.projection);
     let estimatedReplay = false;
-    /** The core's own estimate cannot see replayed reasoning, so estimate here and label the result below. */
+    // Estimate the projected request too when the tokenizer is unavailable.
+    const projected = Object.keys(request.projection).length > 0 || request.handoff !== null;
     const countRequest = async (messages, tools) => {
         const replayed = replay(messages);
         const measured = await count('request', replayed, tools);
@@ -419,7 +440,7 @@ async function main() {
             estimatedReplay = true;
             return measured.estimate;
         }
-        if (measured !== null || preparation?.policy.require_measured_tokens || !replayed.some(message => message.reasoning_content))
+        if (measured !== null || preparation?.policy.require_measured_tokens || !projected && !replayed.some(message => message.reasoning_content))
             return measured;
         estimatedReplay = true;
         return tokenEstimate([replayed, tools]);
@@ -489,7 +510,7 @@ async function main() {
     let result;
     switch (request.operation) {
         case 'prepare':
-            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests);
+            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection);
             break;
         case 'rebuild':
             result = await rebuild(PrepareRequestSchema.parse(request.payload), adapters, replay, request.split, requests);
@@ -520,7 +541,7 @@ async function main() {
         if (omittedSummaryItems)
             result.limitations.push('Fitted valid summary items to the checkpoint budget while keeping their source references and relationships intact.');
         if (repairedSummaryItems)
-            result.limitations.push('Excluded unsupported summary items and their dependent relationships during manual compaction.');
+            result.limitations.push('Excluded unsupported summary items and their dependent relationships during compaction.');
     }
     signal.throwIfAborted();
     send({ version: 1, result });
