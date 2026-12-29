@@ -490,15 +490,14 @@ async function main(): Promise<void> {
           return '';
         }
         const packed = packObservations(batch.previous, added, seenSources, summaryBudget);
-        const combined = [...packed.items, ...added];
-        if (fits(combined, summaryBudget)) return canonical(validateSummary({ items: combined }, seenSources, batch.previous));
+        if (packed) return canonical(packed);
         // Budget pressure must not silently trim an addition or a prior item. Allow one
         // bounded rewrite of prior prose, with no access to change new items or assign links.
-        const edits = await boundedCall(editInstructions, consolidation(packed, added, summaryBudget),
+        const edits = await boundedCall(editInstructions, consolidation(batch.previous, added, summaryBudget),
           editsContract, input.output_tokens, 'consolidation');
-        const changes = proposeEdits(edits, packed);
+        const changes = proposeEdits(edits, batch.previous);
         const review = await boundedCall(reviewInstructions, { changes }, reviewContract, input.output_tokens, 'review');
-        return canonical(consolidate(review, changes, packed, added, seenSources, summaryBudget));
+        return canonical(consolidate(review, changes, batch.previous, added, seenSources, summaryBudget));
       }
       const result = { text: await generate(renderInput(input.prompt), summaryContract(), input.output_tokens, 'full') };
       try {

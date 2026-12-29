@@ -119,7 +119,8 @@ structured client adds the schema once. The plugin changes no model sampling set
 
 When the merged update exceeds the budget, the worker first packs consecutive,
 independent observations of the same epistemic status in citation order. Each line
-identifies its range of citations, and linked items stay separate.
+lists the corresponding citation positions. Shared sources appear once in the list,
+and linked items stay separate. Earlier records and new additions are packed separately.
 An identical suffix can appear once for the group. If needed, the model can then
 propose shorter prose for earlier items. The worker checks literals and status markers
 and requests a separate review of the proposed changes. Only reviewed edits can be
