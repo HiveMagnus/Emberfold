@@ -437,10 +437,12 @@ async function main() {
     const renderInput = (prompt) => {
         const { previous } = SummaryBatchSchema.parse(JSON.parse(prompt));
         const updating = incremental(previous);
+        const crowded = updating && (tokenEstimate(previous) >= summaryBudget * 0.75 || previous.items.length >= 48);
         const instructions = updating
             ? 'The caller retains previous items verbatim. Return additions only. Use supersedes for every explicit correction of a previous value, and resolves when an earlier open task is explicitly closed. Reference the exact previous id. Partial progress, open tickets and reaffirmations never close anything. Include each distinct nonroutine result with its own citation, even when reaffirming an existing restriction. Never treat requirements as verified outcomes.'
             : `Keep the whole summary below ${summaryBudget} tokens. Omit repetitive filler. Retain a few durable items and cite at most 32 original message IDs per item. Copy each source_message_ids value exactly from an excerpt message_id or a retained previous item. Record the exact source name for a correction and what it changed. Preserve distinct commitments and corrections. Retained item bodies must remain unchanged.`;
-        return messagesFor(instructions, summaryPrompt(prompt, earlier, requests, updating), updating ? additionsContract : summaryContract());
+        const pressure = crowded ? ' Space is limited. Use one concise entry per material result, combining related details in that entry. Avoid boilerplate, repeated status, and separate entries for routine checks. Cite the most direct source. Never omit a distinct constraint or uncertainty to shorten a record.' : '';
+        return messagesFor(instructions + pressure, summaryPrompt(prompt, earlier, requests, updating), updating ? additionsContract : summaryContract());
     };
     const replay = sentMessages(preparation, request.reasoning, request.handoff, rebuilding, request.projection);
     let estimatedReplay = false;

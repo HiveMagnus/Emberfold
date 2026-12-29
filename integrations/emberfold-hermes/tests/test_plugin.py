@@ -1187,6 +1187,18 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(self.database.active, prior)
                 self.assertFalse(self.engine._last_compression_made_progress)
 
+    def test_correction_retains_the_path_named_in_a_cited_log(self):
+        active, _ = self.structured_history()
+        for group in [active, self.database.active, self.database.originals]:
+            next(row for row in group if row["message_uid"] == "user-3")["content"] = (
+                "Correction from deploy/current.toml: use the updated manifest.")
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [
+            self.addition(kind="correction", text="Use the updated manifest per staging/check.log.")]})
+        updated = self.engine.compress(active, force=True)
+        correction = engine_module.checkpoint_in(updated)["summary"]["items"][-1]
+        self.assertIn("deploy/current.toml", correction["text"])
+        self.assertEqual(correction["source_message_ids"], ["user-3"])
+
     def test_explicit_closure_can_resolve_an_open_item(self):
         active, _ = self.structured_history()
         for group in [active, self.database.active, self.database.originals]:
@@ -1278,6 +1290,28 @@ class EngineTests(unittest.TestCase):
         self.adopt(output)
         result = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": packed["source_message_ids"]}))
         self.assertEqual(result["messages"], messages[1:5])
+
+    def test_repeated_multi_source_observations_keep_exact_citation_ranges(self):
+        self.engine.settings["summary_max_tokens"] = 700
+        messages = self.initial()
+        suffix = ("Identical read-only response. " * 20).strip()
+        before = [self.addition(id=f"old{i}", text=f"Group {i}: " + suffix,
+                                historical_status="historical_unverified",
+                                source_message_ids=[row["message_uid"] for row in messages[1+i*2:3+i*2]]) for i in range(2)]
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": before})
+        active = self.adopt(self.engine.compress(messages, force=True))
+        active.extend(turns(100, 4))
+        self.database.commit(active)
+        addition = self.addition(text="Delivery uncertain. Check receipt first. " * 8)
+        with patch.object(self.llm, "complete_structured", return_value=self.structured_reply({"items": [addition]})) as llm:
+            output = self.engine.compress(active, force=True)
+            self.assertEqual(llm.call_count, 1)
+        packed, new = engine_module.checkpoint_in(output)["summary"]["items"]
+        self.assertEqual(packed["source_message_ids"], [x["message_uid"] for x in messages[1:5]])
+        self.assertIn("1-2. Group 0", packed["text"])
+        self.assertIn("3-4. Group 1", packed["text"])
+        self.assertEqual(packed["text"].count(suffix), 1)
+        self.assertEqual(new["text"], addition["text"].strip())
 
     def test_multiple_incremental_checkpoints_resume_with_expanded_references(self):
         active, prior = self.structured_history()

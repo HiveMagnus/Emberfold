@@ -18,12 +18,12 @@ export const editsContract = z.toJSONSchema(Edits);
 export const updateInstructions = 'Return only NEW durable items. The caller retains all previous items exactly. Use new unique item IDs. ' +
   'All items are historical_unverified. Cite only the temporary message_id strings of the new excerpts. Never put temporary references in prose. ' +
   'Record each distinct material result with its own evidence, especially restrictions, corrections and their exact source names, failures, paths, values and next steps. ' +
-  'Omit repetitive no-change probes. Preserve uncertainty. Neither a tool call, an instruction nor silence proves an effect or its absence. ' +
+  'For a series of repeated probes with the same outcome, record a single concise observation citing representative results. All originals remain recoverable. Preserve uncertainty. Neither a tool call, an instruction nor silence proves an effect or its absence. ' +
   'Leave supersedes and resolves empty unless the cited result explicitly replaces an earlier value (supersedes) or closes an open task (resolves). ' +
-  'Never resolve a still-open issue, a partial pass, a decision or a reaffirmed requirement. Use a short unique ID and one or two concise sentences per fact. Cite the result directly. Do not repeat read operations or boilerplate.';
+  'Never resolve a still-open issue, a partial pass, a decision or a reaffirmed requirement. Use a short unique ID and one or two concise sentences per fact. Cite the result directly. Do not restate unchanged open items, repeat boilerplate, or log routine read operations separately from their results.';
 export const editInstructions = 'Shorten only the supplied historical records to make room. Return edits with the original item id and concise replacement text. ' +
   'Unlisted records stay unchanged. Preserve all facts, corrections, exact identifiers, numbers, paths, negations, restrictions, uncertainties and unfinished tasks. ' +
-  'Do not change any status. Remove verbosity and repeated wording. Each edit is for ONE item only. Keep all identifiers, filenames and numbers exactly. Omit unchanged items. Never turn a restriction into a claim about what happened.';
+  'Do not change any status. Aim for half the original length where possible using terse wording. The byte savings target excludes citation overhead. Keep every material detail even if you cannot reach the target. Each edit is for ONE item only. Keep all identifiers, filenames and numbers exactly. Omit unchanged items. Never turn a restriction into a claim about what happened.';
 
 function invalid(reason: string): never { throw new Error('INVALID_SUMMARY: ' + reason); }
 
@@ -51,14 +51,31 @@ function contradictsClosure(text: string): boolean {
     /\b(?:not|never|isn['’]t|wasn['’]t) (?:\w+ ){0,2}(?:closed|resolved|fixed|done|settled|finished)\b/iu.test(text);
 }
 
+/** A log file can quote a correction from a different file. Keep that attribution
+ * alongside the correction even when the model only names the log it read. */
+function correctionText(item: Omit<Item, 'historical_status'>, cited: { text: string }[]): string {
+  if (item.kind !== 'correction' && !item.supersedes.length) return item.text;
+  const named = new Set<string>();
+  const reference = /\b(?:from|per|according to|source|in)[:\s]+[`"']?([\w./-]{1,240}\.[a-z][\w-]{0,12})(?=[\s`"',;:)]|\.(?:\s|$)|$)/giu;
+  for (const { text } of cited) {
+    for (const match of text.matchAll(reference)) {
+      const path = match[1]!;
+      if (path.includes('/') && !item.text.includes(path)) named.add(path);
+    }
+  }
+  if (!named.size) return item.text;
+  return item.text + ' Source references in cited excerpts: ' + [...named].join(', ');
+}
+
 /** Do not let schema-valid links turn an open issue or policy into a completed task. */
 export function additions(text: string, previous: Summary, excerpts: { message_id: string; text: string }[], earlier: ReadonlySet<string>): Item[] {
   const refs = new Map(excerpts.map((e, i) => [String(i + 1), e]));
   const prior = new Set(previous.items.map(item => item.id));
-  const added: Item[] = Additions.parse(JSON.parse(text) as unknown).items.map(item => ({
-    ...item, historical_status: 'historical_unverified',
-    source_message_ids: [...new Set(item.source_message_ids.map(alias => refs.get(alias)?.message_id ?? invalid('unknown excerpt')))]
-  }));
+  const added: Item[] = Additions.parse(JSON.parse(text) as unknown).items.map(item => {
+    const cited = item.source_message_ids.map(alias => refs.get(alias) ?? invalid('unknown excerpt'));
+    return { ...item, historical_status: 'historical_unverified', text: correctionText(item, cited),
+      source_message_ids: [...new Set(cited.map(e => e.message_id))] };
+  });
   const all = new Map([...previous.items, ...added].map(item => [item.id, item]));
   if (all.size !== previous.items.length + added.length) invalid('reused item ID');
   for (const item of added) {
@@ -99,7 +116,7 @@ function preservesLiterals(original: string, text: string): boolean {
   return unfinished.test(original) === unfinished.test(text) && negative.test(original) === negative.test(text);
 }
 
-/** Pack only independent, single-source observations. Each prefix and its citation stay
+/** Pack only independent observations. Each prefix and its citation stay
  * in the same position. A repeated suffix is recorded verbatim once for the whole list. */
 export function packObservations(previous: Summary, added: Item[], sources: ReadonlySet<string>, budget: number): Summary {
   const linked = new Set<string>();
@@ -112,24 +129,33 @@ export function packObservations(previous: Summary, added: Item[], sources: Read
   const replacements = new Map<string, Item>();
   for (let i = 0; i < retained.length; i++) {
     const first = retained[i]!;
-    if (first.kind !== 'observation' || first.source_message_ids.length !== 1 || linked.has(first.id)) continue;
+    if (first.kind !== 'observation' || linked.has(first.id) || first.text.startsWith('Separate observations in citation order:')) continue;
     const group = [first];
+    const citations = new Set(first.source_message_ids);
     let suffix = first.text;
     let text = '';
     for (const next of retained.slice(i + 1, i + 32)) {
       if (next.kind !== first.kind || next.epistemic_status !== first.epistemic_status || linked.has(next.id) ||
-          next.source_message_ids.length !== 1 || group.some(x => x.source_message_ids[0] === next.source_message_ids[0])) break;
+          next.text.startsWith('Separate observations in citation order:') || citations.size + next.source_message_ids.length > 32 ||
+          next.source_message_ids.some(id => citations.has(id))) break;
       let length = 0;
       while (length < Math.min(suffix.length, next.text.length) && suffix.at(-1 - length) === next.text.at(-1 - length)) length++;
       suffix = suffix.slice(suffix.length - length);
       // Factor at a word boundary. Use whole rows if there is no substantial repeated suffix.
       const tail = suffix.replace(/^\S*\s*/u, '');
       const shared = tail.length >= 80 ? tail : '';
-      const lines = [...group, next].map((x, n) => (n + 1) + '. ' + x.text.slice(0, x.text.length - shared.length));
+      let offset = 0;
+      const lines = [...group, next].map(x => {
+        const start = offset + 1;
+        offset += x.source_message_ids.length;
+        const range = start === offset ? String(start) : start + '-' + offset;
+        return range + '. ' + x.text.slice(0, x.text.length - shared.length);
+      });
       const candidate = 'Separate observations in citation order:\n' + lines.join('\n') +
         (shared ? '\nIdentical continuation of each observation:\n' + shared : '');
       if (candidate.length > 4000) break;
       group.push(next);
+      for (const id of next.source_message_ids) citations.add(id);
       text = candidate;
     }
     if (group.length < 2) continue;
