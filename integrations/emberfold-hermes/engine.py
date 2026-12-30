@@ -32,6 +32,14 @@ STEP_REQUEST_LIMIT = 1200
 SHORTEST_TAIL = 6  # Messages kept when the turn would otherwise stop.
 TIMED_SESSIONS = 100
 OVER_BUDGET = "the newest messages and protected content alone exceed the safe input limit"
+FINISH_SECONDS = 10  # Kept free after an optional summarizer call, so the pass can still publish what it has.
+# Failures that change nothing. An automatic pass reports them and lets a fitting turn continue.
+CONTINUE_REASONS = {
+    "CHECKPOINT_HEAD_CHANGED": "this request does not carry the current Emberfold checkpoint. Hermes can leave it out when a conversation "
+                               "is longer than compression.hygiene_hard_message_limit",
+    "POLICY_CHANGED": "the Emberfold settings changed since the last checkpoint. Run hermes emberfold rebuild for this session",
+    "INVALID_SUMMARY": "the summarizer returned no usable summary",
+}
 REASONING_KEYS = {"reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items"}
 MEDIA_TOKENS = 1500  # Hermes's own flat cost for one image.
 MEDIA_PARTS = {"image_url": "image", "input_image": "image", "image": "image", "audio": "audio", "input_audio": "audio",
@@ -640,6 +648,9 @@ class EmberfoldEngine(ContextEngine):
                 return None
         if not self.llm:
             raise EmberfoldError("SUMMARIZER_UNAVAILABLE: enable the plugin in Hermes")
+        optional = bool(params.get("optional"))
+        if optional and (remaining := remaining - FINISH_SECONDS) < 1:
+            return {"stopped": True}
         options = {"task": TASK, "max_tokens": params["max_tokens"],
                    "timeout": min(remaining, auxiliary_route(self.config)["timeout"]),
                    "purpose": "emberfold.historical-compaction"}
@@ -670,8 +681,13 @@ class EmberfoldEngine(ContextEngine):
             # Let the worker reject the candidate and apply its bounded retry.
             return {"invalid_summary": True}
         except TimeoutError:
+            if optional:
+                return {"stopped": True}
             raise EmberfoldError("COMPACTION_TIMEOUT") from None
         except Exception:
+            if optional:
+                # The pass already has a usable result and keeps it.
+                return {"stopped": True}
             if _deadline.get() and time.monotonic() >= _deadline.get():
                 raise EmberfoldError("COMPACTION_TIMEOUT") from None
             raise EmberfoldError("PROVIDER_FAILED: host-owned summarization did not complete") from None
@@ -1004,6 +1020,13 @@ class EmberfoldEngine(ContextEngine):
                     size = {"tokens": before, "token_method": before_method} if before is not None else self._host_tokens(current_tokens)
                     self.last_result = {"compacted": False, **size, "limitations": [OVER_BUDGET]}
                     self._last_compress_aborted, self._last_summary_error = True, OVER_BUDGET
+                    self._defer_retry(current_tokens)
+                    return messages
+                if (not force and not bypass_cooldown and self.last_error in CONTINUE_REASONS
+                        and type(current_tokens) is int and current_tokens < limit):
+                    # Nothing was changed and the request still fits. Hermes shows the reason and the turn goes on.
+                    self.last_result = {"compacted": False, **self._host_tokens(current_tokens), "limitations": [CONTINUE_REASONS[self.last_error]]}
+                    self._last_compress_aborted, self._last_summary_error = True, CONTINUE_REASONS[self.last_error]
                     self._defer_retry(current_tokens)
                     return messages
                 raise

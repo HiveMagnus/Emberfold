@@ -1,4 +1,4 @@
-import { additions, additionsContract, consolidate, consolidation, editInstructions, editsContract, fits, packObservations, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
+import { additions, additionsContract, consolidate, consolidation, editInstructions, editsContract, fits, makeRoom, packObservations, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { prepareContext, rebuildCheckpoint, checkpointDigest, validateCheckpoint, validateSummary, canonical, sha256, tokenEstimate, PrepareRequestSchema, ValidationRequestSchema, SummarySchema } from '@hivemagnus/emberfold';
@@ -58,7 +58,8 @@ let summarySchema;
 const summaryContract = () => summarySchema ??= z.toJSONSchema(SummarySchema);
 const SummaryReplySchema = z.union([
     z.object({ text: z.string().max(limit), provider: z.string().min(1), model: z.string().min(1) }).strict(),
-    z.object({ invalid_summary: z.literal(true) }).strict()
+    z.object({ invalid_summary: z.literal(true) }).strict(),
+    z.object({ stopped: z.literal(true) }).strict()
 ]);
 const SummaryBatchSchema = z.object({
     previous: z.object({ items: z.array(SummarySchema.shape.items.element) }),
@@ -146,11 +147,11 @@ function sentMessages(request, reasoning, handoff, rebuild, projection) {
     if (!request || !Object.keys(reasoning).length && handoff === null && !Object.keys(projection).length)
         return Object.assign((messages) => messages, { choose: () => undefined });
     const summary = handoff !== null && request.checkpoint ? '\n' + canonical(request.checkpoint.summary) : null;
-    const covered = new Set(rebuild ? [] : request.checkpoint?.source_message_ids);
     const projected = new Set(Object.keys(projection));
     const match = (body) => body.role === 'assistant' || projected.size ? canonical(body) : null;
     const index = (window, without) => {
         const rows = new Map();
+        const covered = new Set(rebuild ? [] : window.checkpoint?.source_message_ids);
         for (const { id, ...body } of [...window.history, ...window.current]) {
             if (covered.has(id) || without.has(id))
                 continue;
@@ -209,23 +210,27 @@ const SourceIdBytes = 80;
 function planned(request, parts) {
     const messages = [...request.history, ...request.current];
     const position = new Map(messages.map((message, index) => [message.id, index]));
+    const ordered = [...parts].sort((left, right) => position.get(left[0]) - position.get(right[0]));
     const chosen = new Set(parts.flat());
     const covered = new Set(request.checkpoint?.source_message_ids);
     const rest = request.exchanges.map(exchange => ({ ...exchange, message_ids: exchange.message_ids.filter(id => !chosen.has(id)),
         completed: exchange.message_ids.every(id => covered.has(id)) })).filter(exchange => exchange.message_ids.length);
     const exchanges = [...rest.filter(exchange => exchange.completed),
-        ...[...parts].sort((left, right) => position.get(left[0]) - position.get(right[0]))
-            .map(message_ids => ({ id: 'part:' + message_ids[0], message_ids, completed: true })),
+        ...ordered.map(message_ids => ({ id: 'part:' + message_ids[0], message_ids, completed: true })),
         ...rest.filter(exchange => !exchange.completed)];
-    return { chosen, request: { ...request, exchanges, policy: { ...request.policy, recent_exchanges: 0 },
+    return { chosen, parts: ordered, request: { ...request, exchanges, policy: { ...request.policy, recent_exchanges: 0 },
             history: exchanges.flatMap(exchange => exchange.message_ids.map(id => messages[position.get(id)])),
             current: request.current.filter(message => !chosen.has(message.id)) } };
 }
-/** A checkpoint records the configured policy, not the one a plan used to offer its parts. */
-function sealed(result, policy) {
+/**
+ * A checkpoint records the configured policy, not the one a plan used to offer its parts. One made in several portions
+ * follows the checkpoint this pass began with, because the ones in between were never published.
+ */
+function sealed(result, { policy, checkpoint }) {
     if (!result.candidate_checkpoint)
         return result;
-    const { checkpoint_sha256: replaced, ...body } = { ...result.candidate_checkpoint, policy_sha256: sha256(canonical(policy)) };
+    const { checkpoint_sha256: replaced, ...body } = { ...result.candidate_checkpoint, policy_sha256: sha256(canonical(policy)),
+        parent_id: result.candidate_checkpoint.parent_id && (checkpoint?.id ?? null), generation: result.candidate_checkpoint.parent_id ? (checkpoint?.generation ?? 0) + 1 : result.candidate_checkpoint.generation };
     void replaced;
     return { ...result, candidate_checkpoint: { ...body, checkpoint_sha256: checkpointDigest(body) } };
 }
@@ -321,13 +326,40 @@ function trimToolExcerpt(text, limit) {
     return text.slice(0, head).replace(/[\uD800-\uDBFF]$/u, '') + '\n[Excerpt shortened. Exact source retained.]\n' +
         text.slice(-tail).replace(/^[\uDC00-\uDFFF]/u, '');
 }
-function summaryPrompt(prompt, earlier, requests, incremental) {
+/** What the summarizer sees of a message, at most. */
+const ToolPreview = 384;
+/** The prompt around the previous summary and the excerpts, in tokens. */
+const PromptOverhead = 2500;
+/** Splits a plan, oldest first, into portions that one summarizer call can usually read. */
+function portions(request, parts) {
+    const messages = new Map([...request.history, ...request.current].map(message => [message.id, message]));
+    const room = Math.max(1000, request.policy.summarizer_input_tokens - (request.checkpoint ? tokenEstimate(request.checkpoint.summary) : 0) - PromptOverhead);
+    const cost = (ids) => ids.reduce((sum, id) => {
+        const { role, content, tool_calls: calls } = messages.get(id);
+        const text = Buffer.byteLength(content ?? '');
+        return sum + (role === 'tool' ? Math.min(text, ToolPreview) : text) + 160 +
+            (calls ?? []).reduce((total, call) => total + 80 + Math.min(320, call.function.arguments.length), 0);
+    }, 0) / 3;
+    const result = [];
+    let used = Infinity;
+    for (const part of parts) {
+        const size = cost(part);
+        if (used + size > room) {
+            result.push([]);
+            used = 0;
+        }
+        result.at(-1).push(part);
+        used += size;
+    }
+    return result;
+}
+function summaryPrompt(prompt, earlier, requests, incremental, rejection) {
     const { rejected_candidate, validation_error, excerpts, ...batch } = PromptBatchSchema.parse(JSON.parse(prompt));
     void rejected_candidate;
     // Keep a useful preview for ordinary tool calls while bounding the total
     // preview text in exchanges that contain dozens of long results.
     const longResults = excerpts.filter(excerpt => excerpt.role === 'tool' && excerpt.text.length > 128).length;
-    const toolPreview = Math.min(384, Math.max(128, Math.floor(8192 / Math.max(1, longResults))));
+    const toolPreview = Math.min(ToolPreview, Math.max(128, Math.floor(8192 / Math.max(1, longResults))));
     const evidence = excerpts.map(excerpt => ({
         ...excerpt,
         ...(earlier.has(excerpt.message_id) ? { older_than_previous: true } : {}),
@@ -341,9 +373,51 @@ function summaryPrompt(prompt, earlier, requests, incremental) {
         ...(update ? { instruction: updateInstructions, previous: update.previous, excerpts: update.excerpts } : {}),
         ...(continuing.length ? { continuing_requests: continuing, continuing_note: 'Some excerpts are finished steps of these requests, which stay in the conversation word for word. Record what those steps found, changed or ruled out, with exact names, paths and values, so the work continues without repeating them. Say that the step was already done. Do not record the request itself, and cite only excerpt message IDs.' } : {}),
         ...(evidence.some(excerpt => earlier.has(excerpt.message_id)) ? { chronology: 'Excerpts marked older_than_previous come from before the previous items. They never correct, supersede or reopen a previous item. Later messages may already have settled anything they leave open, so do not record their requests, questions or pending work as open items.' } : {}),
-        ...(validation_error ? { validation_error: detail ?? 'The response failed summary validation.' } : {}) });
+        ...(validation_error ? { validation_error: detail ?? rejection ?? 'The response failed summary validation.' } : {}) });
 }
-async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests, projection) {
+/**
+ * Summarizes a plan one portion at a time. Each portion yields a complete checkpoint, so when a later one fails or the
+ * time runs short, the pass keeps what it has and the remaining messages stay in the conversation.
+ */
+async function prepareInPortions(payload, plan, first, adapters, replay, clock) {
+    const [opening, ...later] = portions(plan.request, plan.parts);
+    if (!opening || !later.length)
+        return prepareContext(first, adapters);
+    const { policy } = plan.request;
+    let window = planned(payload, opening);
+    const run = (next, force) => {
+        replay.choose(next.request, next.chosen);
+        return prepareContext({ ...next.request, policy, force }, adapters);
+    };
+    clock.more = true;
+    let done = await run(window, first.force);
+    if (!done.candidate_checkpoint)
+        return done;
+    clock.optional = true;
+    try {
+        for (const [index, portion] of later.entries()) {
+            if (!clock.roomFor(1))
+                break;
+            clock.more = index < later.length - 1;
+            const next = planned({ ...window.request, checkpoint: done.candidate_checkpoint }, portion);
+            const result = await run(next, true);
+            if (!result.candidate_checkpoint)
+                break;
+            window = next;
+            done = result;
+        }
+    }
+    catch (error) {
+        // A stop by the user ends the worker itself. Any other failure costs only its own portion.
+        if (error instanceof Error && error.message.startsWith('SUMMARIZER_ROUTE_CHANGED'))
+            throw error;
+    }
+    finally {
+        clock.optional = clock.more = false;
+    }
+    return done;
+}
+async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests, projection, clock) {
     if (payload.dry_run)
         return prepareContext(payload, adapters);
     const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
@@ -367,7 +441,9 @@ async function prepare(payload, adapters, receivedSummary, reasoning, replay, gr
         ? { ...window, force: true } : window;
     try {
         try {
-            return { ...sealed(await prepareContext(request, adapters), payload.policy), tokens_before: measured };
+            // A request over the window must fit after this pass, so it is prepared as a whole.
+            const result = chosen && preflight.fits ? await prepareInPortions(payload, plan, request, adapters, replay, clock) : await prepareContext(request, adapters);
+            return { ...sealed(result, payload), tokens_before: measured };
         }
         catch (error) {
             if (request === payload || !(error instanceof Error) || !error.message.startsWith('CONTEXT_BUDGET_EXCEEDED:'))
@@ -402,7 +478,7 @@ async function rebuild(payload, adapters, replay, split, requests) {
         if (!plan.chosen.has(part.request_id))
             for (const id of part.message_ids)
                 requests.set(id, part.request);
-    return sealed(await rebuildCheckpoint(plan.request, adapters), payload.policy);
+    return sealed(await rebuildCheckpoint(plan.request, adapters), payload);
 }
 async function main() {
     const request = EnvelopeSchema.parse(await read());
@@ -411,6 +487,12 @@ async function main() {
     let receivedSummary = false;
     let omittedSummaryItems = 0;
     let repairedSummaryItems = 0;
+    let unlinkedSummaryItems = 0;
+    let rejection = null;
+    const began = performance.now();
+    let slowest = 0;
+    const clock = { optional: false, more: false,
+        roomFor: calls => performance.now() - began + calls * slowest * 1.25 < request.timeout_ms * 0.85 };
     const preparation = request.operation === 'prepare' || request.operation === 'rebuild'
         ? PrepareRequestSchema.parse(request.payload) : null;
     const summaryBudget = preparation?.policy.summary_max_tokens ?? 4000;
@@ -442,7 +524,7 @@ async function main() {
             ? 'The caller retains previous items verbatim. Return additions only. Use supersedes for every explicit correction of a previous value, and resolves when an earlier open task is explicitly closed. Reference the exact previous id. Partial progress, open tickets and reaffirmations never close anything. Include each distinct nonroutine result with its own citation, even when reaffirming an existing restriction. Never treat requirements as verified outcomes.'
             : `Keep the whole summary below ${summaryBudget} tokens. Omit repetitive filler. Retain a few durable items and cite at most 32 original message IDs per item. Copy each source_message_ids value exactly from an excerpt message_id or a retained previous item. Record the exact source name for a correction and what it changed. Preserve distinct commitments and corrections. Retained item bodies must remain unchanged.`;
         const pressure = crowded ? ' Space is limited. Use one concise entry per material result, combining related details in that entry. Avoid boilerplate, repeated status, and separate entries for routine checks. Cite the most direct source. Never omit a distinct constraint or uncertainty to shorten a record.' : '';
-        return messagesFor(instructions + pressure, summaryPrompt(prompt, earlier, requests, updating), updating ? additionsContract : summaryContract());
+        return messagesFor(instructions + pressure, summaryPrompt(prompt, earlier, requests, updating, rejection), updating ? additionsContract : summaryContract());
     };
     const replay = sentMessages(preparation, request.reasoning, request.handoff, rebuilding, request.projection);
     let estimatedReplay = false;
@@ -463,7 +545,11 @@ async function main() {
     const requestCounts = new Map();
     const generate = async (messages, schema, maxTokens, mode) => {
         signal.throwIfAborted();
-        const result = SummaryReplySchema.parse(await callback('summarize', { messages, max_tokens: maxTokens, schema, mode }));
+        const started = performance.now();
+        const result = SummaryReplySchema.parse(await callback('summarize', { messages, max_tokens: maxTokens, schema, mode, optional: clock.optional || mode !== 'full' && mode !== 'incremental' }));
+        slowest = Math.max(slowest, performance.now() - started);
+        if ('stopped' in result)
+            throw new Error('INVALID_SUMMARY: the summarizer did not finish in time');
         receivedSummary = true;
         if ('invalid_summary' in result)
             return '';
@@ -501,24 +587,44 @@ async function main() {
                     const reply = await generate(renderInput(input.prompt), additionsContract, input.output_tokens, 'incremental');
                     let added;
                     try {
-                        added = additions(reply, batch.previous, batch.excerpts, earlier);
-                        const items = [...batch.previous.items, ...added];
-                        if (fits(items, summaryBudget))
-                            return canonical(validateSummary({ items }, seenSources, batch.previous));
+                        const read = additions(reply, batch.previous, batch.excerpts, earlier);
+                        added = read.items;
+                        rejection = null;
+                        repairedSummaryItems += read.rejected;
+                        unlinkedSummaryItems += read.unlinked;
                     }
-                    catch {
+                    catch (error) {
                         // The core retries once against the same evidence. Never parse an invalid delta as a full replacement.
+                        rejection = error instanceof Error && error.message.startsWith('INVALID_SUMMARY: ') ? error.message : null;
                         return '';
                     }
-                    const packed = packObservations(batch.previous, added, seenSources, summaryBudget);
+                    const items = [...batch.previous.items, ...added];
+                    if (fits(items, summaryBudget))
+                        return canonical(validateSummary({ items }, seenSources, batch.previous));
+                    const packed = items.length <= 64 ? packObservations(batch.previous, added, seenSources, summaryBudget) : null;
                     if (packed)
                         return canonical(packed);
-                    // Budget pressure must not silently trim an addition or a prior item. Allow one
-                    // bounded rewrite of prior prose, with no access to change new items or assign links.
-                    const edits = await boundedCall(editInstructions, consolidation(batch.previous, added, summaryBudget), editsContract, input.output_tokens, 'consolidation');
-                    const changes = proposeEdits(edits, batch.previous);
-                    const review = await boundedCall(reviewInstructions, { changes }, reviewContract, input.output_tokens, 'review');
-                    return canonical(consolidate(review, changes, batch.previous, added, seenSources, summaryBudget));
+                    // Prefer shorter wording over fewer records. Allow one bounded rewrite of prior prose, with no access to change
+                    // new items or assign links. Its two calls run at most once per pass, because the user waits for them.
+                    if (items.length <= 64 && !clock.more && clock.roomFor(2)) {
+                        try {
+                            const edits = await boundedCall(editInstructions, consolidation(batch.previous, added, summaryBudget), editsContract, input.output_tokens, 'consolidation');
+                            const changes = proposeEdits(edits, batch.previous);
+                            const review = await boundedCall(reviewInstructions, { changes }, reviewContract, input.output_tokens, 'review');
+                            return canonical(consolidate(review, changes, batch.previous, added, seenSources, summaryBudget));
+                        }
+                        catch (error) {
+                            const rejected = error instanceof SyntaxError || error instanceof z.ZodError || error instanceof Error && error.message.startsWith('INVALID_SUMMARY:');
+                            if (!rejected)
+                                throw error;
+                        }
+                    }
+                    // A full summary must not end compaction for the rest of the conversation.
+                    const room = makeRoom(batch.previous, added, seenSources, summaryBudget);
+                    if (!room)
+                        throw new Error('INVALID_SUMMARY: checkpoint exceeds summary budget');
+                    omittedSummaryItems += room.omitted;
+                    return canonical(room.summary);
                 }
                 const result = { text: await generate(renderInput(input.prompt), summaryContract(), input.output_tokens, 'full') };
                 try {
@@ -558,7 +664,7 @@ async function main() {
     let result;
     switch (request.operation) {
         case 'prepare':
-            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection);
+            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock);
             break;
         case 'rebuild':
             result = await rebuild(PrepareRequestSchema.parse(request.payload), adapters, replay, request.split, requests);
@@ -587,7 +693,9 @@ async function main() {
                 result.limitations.push(label);
         }
         if (omittedSummaryItems)
-            result.limitations.push('Fitted valid summary items to the checkpoint budget while keeping their source references and relationships intact.');
+            result.limitations.push('Fitted valid summary items to the checkpoint budget while keeping their source references and relationships intact. Recall still returns the sources of the items left out.');
+        if (unlinkedSummaryItems)
+            result.limitations.push('Removed summary links without support in their sources. The linked items stay as they were.');
         if (repairedSummaryItems)
             result.limitations.push('Excluded unsupported summary items and their dependent relationships during compaction.');
     }

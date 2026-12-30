@@ -11,7 +11,7 @@ Use a configured Hermes installation with the context-engine and plugin LLM
 interfaces. The first verified runtime is Hermes `cabaf053b5b42885a9b11827925473748e54b090`.
 Install Node `^24.22.3` or `^26.13.1`. No root privileges or Docker are required.
 Replace `RELEASE_COMMIT` with the full commit in the installation command published
-with [plugin 0.3.1](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.3.1).
+with [plugin 0.3.2](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.3.2).
 
 ```bash
 hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref RELEASE_COMMIT --enable
@@ -19,7 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This pins [plugin 0.3.1](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.3.1),
+This pins [plugin 0.3.2](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.3.2),
 which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
@@ -98,7 +98,10 @@ fits, or Hermes allows no other pass. The newest messages, up to six, stay even 
 freed. It holds no message content.
 
 If the summarizer fails or returns an invalid summary while the request still fits, the
-turn continues unchanged and Emberfold tries again after the request has grown.
+turn continues unchanged and Emberfold tries again after the request has grown. The same
+applies when the settings changed since the last checkpoint, or when Hermes shortened a
+conversation past `compression.hygiene_hard_message_limit` and left out the checkpoint.
+Hermes then shows the reason.
 
 When even the newest messages exceed the safe input limit, automatic compaction leaves
 every message as it was, reports the real size, and has Hermes show the reason.
@@ -128,9 +131,20 @@ used. It assigns fresh identities to changed bodies and updates dependent links.
 Citations, protected text and metadata stay under host control. Model review cannot
 guarantee that paraphrases preserve every nuance.
 
-The worker never trims an incremental update to fit. If validation fails or the
-complete update cannot fit, automatic compaction keeps a fitting transcript unchanged.
-Manual compaction reports the failure. All calls share the operation deadline.
+The worker reads each new item by itself. It removes a link that the cited text does
+not support, such as a reported resolution without explicit evidence: the earlier item
+stays open and the new item stays as an unlinked record. It leaves out an item whose
+sources are unknown or contradict it. A retry tells the model what was wrong.
+
+If the update still does not fit, the worker leaves out whole records, observations and
+hypotheses first and the oldest first within a kind. Linked records leave together, so a
+settled item never looks open again. The checkpoint still covers their sources, and recall
+returns them exactly. The result's limitations say when this happened.
+
+A large pass runs in portions, oldest first. Each portion ends with a complete checkpoint.
+If a later one fails or the time runs short, the pass keeps what it has and the remaining
+messages stay in the conversation. The shorter wording is requested at most once per pass.
+All calls share the operation deadline.
 The summarizer usage in the last successful result includes counts of incremental,
 consolidation and review calls when used.
 
