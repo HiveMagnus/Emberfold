@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## Hermes Plugin 0.3.2 - 2026-12-30
+
+- Keep the supported items of an incremental summary when one item is not supported.
+  Previously a single unproven resolution rejected the whole update, and the same
+  rejection could repeat on every later pass. Unsupported links are removed, and
+  earlier items stay as they were. A retry now tells the model what was wrong.
+- Continue when a full summary cannot be reworded to fit. The least important and
+  oldest records are left out first, and recall still returns their exact sources.
+- Compact large requests in portions and keep the finished ones when a later portion
+  fails or the time runs short.
+- Let a turn that still fits continue when Hermes leaves the checkpoint out of a
+  shortened conversation or the settings have changed, and show the reason.
+- The checkpoint format and policy digest are unchanged. Existing sessions need no migration.
+
 ## Hermes Plugin 0.3.1 - 2026-12-29
 
 - Resume checkpoints when Hermes removes memory-context markers during transcript

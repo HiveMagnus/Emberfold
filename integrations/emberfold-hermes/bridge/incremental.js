@@ -62,34 +62,102 @@ function correctionText(item, cited) {
         return item.text;
     return item.text + ' Source references in cited excerpts: ' + [...named].join(', ');
 }
-/** Do not let schema-valid links turn an open issue or policy into a completed task. */
+const closing = /\b(?:closed|resolved|completed|fixed|done|settled|finished)\b/iu;
+/**
+ * Reads each new item by itself, so one unsupported item does not cost the others.
+ *
+ * A schema-valid link must not turn an open issue or policy into a completed task. A link without support in the cited
+ * excerpts is removed: the earlier item stays as it was, and the new item stays as an unlinked historical record. An
+ * item is left out when its sources are unknown or when they contradict it. `rejected` counts the items left out.
+ */
 export function additions(text, previous, excerpts, earlier) {
     const refs = new Map(excerpts.map((e, i) => [String(i + 1), e]));
-    const prior = new Set(previous.items.map(item => item.id));
-    const added = Additions.parse(JSON.parse(text)).items.map(item => {
-        const cited = item.source_message_ids.map(alias => refs.get(alias) ?? invalid('unknown excerpt'));
-        return { ...item, historical_status: 'historical_unverified', text: correctionText(item, cited),
-            source_message_ids: [...new Set(cited.map(e => e.message_id))] };
-    });
-    const all = new Map([...previous.items, ...added].map(item => [item.id, item]));
-    if (all.size !== previous.items.length + added.length)
-        invalid('reused item ID');
-    for (const item of added) {
-        if (item.source_message_ids.some(id => earlier.has(id)) &&
-            (item.kind === 'open_item' || [...item.resolves, ...item.supersedes].some(id => prior.has(id))))
-            invalid('out of order change');
-        for (const id of item.resolves) {
-            const evidence = excerpts.filter(e => item.source_message_ids.includes(e.message_id));
-            if (!evidence.some(e => /\b(?:closed|resolved|completed|fixed|done|settled|finished)\b/iu.test(e.text) && !contradictsClosure(e.text)))
-                invalid('closure missing explicit evidence');
-            if (all.get(id)?.kind !== 'open_item' || item.epistemic_status === 'unresolved' ||
-                item.kind === 'open_item' || contradictsClosure(item.text) || item.supersedes.includes(id))
-                invalid('unsupported closure');
+    const known = new Map(previous.items.map(item => [item.id, item]));
+    const prior = new Set(known.keys());
+    const { items: proposed } = Additions.parse(JSON.parse(text));
+    const taken = new Set([...prior, ...proposed.map(item => item.id)]);
+    const items = [];
+    let unlinked = 0;
+    let reason = 'no supported items';
+    for (const item of proposed) {
+        const cited = item.source_message_ids.flatMap(alias => refs.get(alias) ?? []);
+        if (cited.length !== item.source_message_ids.length) {
+            reason = 'unknown excerpt';
+            continue;
         }
-        if ([...item.supersedes, ...item.resolves].some(id => !all.has(id)))
-            invalid('unknown relationship');
+        const late = cited.some(e => earlier.has(e.message_id));
+        if (late && item.kind === 'open_item') {
+            reason = 'out of order change';
+            continue;
+        }
+        const supported = cited.some(e => closing.test(e.text) && !contradictsClosure(e.text));
+        // The item claims a closure that its own sources deny.
+        if (item.resolves.length && !supported && !contradictsClosure(item.text) && cited.some(e => contradictsClosure(e.text))) {
+            reason = 'closure contradicted by its evidence';
+            continue;
+        }
+        // Links point only to earlier items, so they cannot form a cycle.
+        const linkable = (id) => known.has(id) && !(late && prior.has(id));
+        const supersedes = item.supersedes.filter(linkable);
+        const resolves = item.resolves.filter(id => linkable(id) && supported && known.get(id).kind === 'open_item' &&
+            item.epistemic_status !== 'unresolved' && item.kind !== 'open_item' && !contradictsClosure(item.text) && !supersedes.includes(id));
+        unlinked += item.supersedes.length + item.resolves.length - supersedes.length - resolves.length;
+        // A reused ID would change an existing item. Keep that item and record this one separately.
+        let id = item.id;
+        for (let n = 2; known.has(id) || id !== item.id && taken.has(id); n++)
+            id = item.id + '-' + n;
+        const added = { ...item, id, supersedes, resolves, historical_status: 'historical_unverified', text: correctionText(item, cited),
+            source_message_ids: [...new Set(cited.map(e => e.message_id))] };
+        known.set(id, added);
+        items.push(added);
     }
-    return added;
+    if (!items.length)
+        invalid(reason);
+    return { items, rejected: proposed.length - items.length, unlinked };
+}
+const importance = {
+    observation: 0, hypothesis: 0, status: 1, behavior_change: 2, canon: 3, decision: 4, open_item: 5, correction: 6
+};
+/**
+ * The last resort when a merged update exceeds the budget and shorter wording was not accepted. It leaves out whole
+ * records, the least important kinds first and the oldest first within a kind. Every remaining record keeps its exact
+ * body. Linked records leave together, so a settled item never looks open again. The checkpoint still covers the
+ * sources of the records left out, so recall returns them exactly.
+ */
+export function makeRoom(previous, added, sources, budget) {
+    const all = [...previous.items, ...added];
+    const group = new Map(all.map(item => [item.id, item.id]));
+    const root = (id) => { while (group.get(id) !== id)
+        id = group.get(id); return id; };
+    const targets = new Set();
+    for (const item of all)
+        for (const id of [...item.supersedes, ...item.resolves]) {
+            targets.add(id);
+            group.set(root(id), root(item.id));
+        }
+    // A linked group counts as much as its most important record that nothing has replaced or settled.
+    const rank = new Map();
+    for (const item of all)
+        if (!targets.has(item.id))
+            rank.set(root(item.id), Math.max(rank.get(root(item.id)) ?? 0, importance[item.kind]));
+    const groups = [...rank].sort((left, right) => left[1] - right[1]).map(([id]) => id);
+    const removed = new Set();
+    for (const id of groups.slice(0, -1)) {
+        removed.add(id);
+        const keep = (item) => !removed.has(root(item.id));
+        const before = { items: previous.items.filter(keep) };
+        const updates = added.filter(keep);
+        const omitted = all.length - before.items.length - updates.length;
+        const items = [...before.items, ...updates];
+        if (fits(items, budget))
+            return { summary: validateSummary({ items }, sources, previous), omitted };
+        if (items.length > 64)
+            continue;
+        const packed = packObservations(before, updates, sources, budget);
+        if (packed)
+            return { summary: packed, omitted };
+    }
+    return null;
 }
 export function fits(items, budget) {
     return items.length <= 64 && tokenEstimate({ items }) <= budget;
