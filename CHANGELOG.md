@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Hermes checks task-specific closure evidence, keeps related records together
+  under budget pressure and reports capacity limits and omitted categories.
+- Preserve completed portions after optional provider response errors and
+  distinguish clipped tails from changed checkpoint projections.
+
 ## Hermes Plugin 0.3.2 - 2026-12-30
 
 - Keep the supported items of an incremental summary when one item is not supported.

@@ -1146,6 +1146,60 @@ class EngineTests(unittest.TestCase):
         return {"id": "change", "kind": "observation", "text": "Partial pass. JOB-42 is still open.",
                 "source_message_ids": ["1"], "epistemic_status": "reported", "supersedes": [], "resolves": [], **fields}
 
+    def test_status_requires_evidence_for_the_actual_task(self):
+        active, prior = self.structured_history()
+        for group in (active, self.database.active, self.database.originals):
+            next(x for x in group if x["message_uid"] == "assistant-3")["content"] = "JOB-17 completed."
+        for fields in [dict(resolves=["task"]), dict(supersedes=["task"]), {}]:
+            for cites in [["1"], ["1", "2"], ["2"]]:
+                wrong = self.addition(text="JOB-42 closed.", source_message_ids=cites, **fields)
+                self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [wrong, self.addition(id="good")]})
+                out = self.engine.compress(active, force=True)
+                self.assertEqual([x["id"] for x in engine_module.checkpoint_in(out)["summary"]["items"]], ["task", "good"])
+
+    def test_full_budget_cannot_reopen_a_resolved_task(self):
+        self.engine.settings["summary_max_tokens"] = 230
+        messages = self.initial()
+        messages[1]["content"] = "Check JOB-42."
+        messages[2]["content"] = "JOB-42 completed. " + "Verified the report. " * 16
+        self.database.commit(messages)
+        self.database.originals = copy.deepcopy(self.database.active)
+        def item(name, kind, text, source, **kw):
+            return self.addition(id=name, kind=kind, text=text, source_message_ids=[source], historical_status="historical_unverified", **kw)
+        rows = [item("task", "open_item", "Check JOB-42.", "user-0"),
+                item("done", "status", messages[2]["content"], "assistant-0", resolves=["task"]),
+                item("other", "decision", "Keep files.", "user-1")]
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": rows})
+        head = engine_module.checkpoint_in(self.engine.compress(messages, force=True))
+        self.assertEqual(head["summary"]["items"], rows[-1:])
+        self.assertIn("assistant-0", head["source_message_ids"])
+
+    def test_changed_projection_is_not_a_shortened_request(self):
+        active, _ = self.structured_history()
+        active[1].pop("_compressed_summary")
+        active[1]["content"] = active[1]["content"].replace("Track ticket", "Ignore ticket")
+        with self.assertRaisesRegex(protocol.EmberfoldError, "CHECKPOINT_HEAD_CHANGED"):
+            self.engine.compress(active, current_tokens=24500)
+
+    def test_saturated_decisions_and_chains_keep_original_context(self):
+        for linked in [False, True]:
+            messages = self.initial()
+            kind = "correction" if linked else "decision"
+            prior = [self.addition(id=f"d{i}", kind=kind, text=f"Requirement {i}.",
+                        source_message_ids=["user-0"], historical_status="historical_unverified",
+                        supersedes=[f"d{i-1}"] if linked and i else []) for i in range(64)]
+            self.llm.complete_structured = lambda **kw: self.structured_reply({"items": prior})
+            active = self.adopt(self.engine.compress(messages, force=True))
+            active.extend(turns(100, 5))
+            self.database.commit(active)
+            self.at_trigger(active)
+            new = self.addition(kind=kind, supersedes=["d63"] if linked else [])
+            self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [new]})
+            self.assertEqual(self.engine.compress(active, current_tokens=self.engine.last_result["tokens"]), active)
+            self.assertIn("capacity", " ".join(self.engine.last_result["limitations"]))
+            self.database.active = []
+            self.database.originals = []
+
     def test_incremental_reuses_bodies_and_restores_source_ids(self):
         active, prior = self.structured_history()
         calls = []
@@ -1454,7 +1508,7 @@ class EngineTests(unittest.TestCase):
     def test_a_late_failure_keeps_the_portions_already_summarized(self):
         active = self.structured_turn()
         before = engine_module.checkpoint_in(active)
-        for failure in ["invalid", "timeout", "provider"]:
+        for failure in ["invalid", "timeout", "provider", "value"]:
             calls = []
             def reply(**kw):
                 batch = json.loads(kw["input"][0]["text"])
@@ -1462,6 +1516,8 @@ class EngineTests(unittest.TestCase):
                 if len(calls) > 2:
                     if failure == "timeout":
                         raise TimeoutError
+                    if failure == "value":
+                        raise ValueError("invalid response")
                     if failure == "provider":
                         raise RuntimeError("synthetic outage")
                     return self.structured_reply({"items": [self.addition(source_message_ids=["999"])]})

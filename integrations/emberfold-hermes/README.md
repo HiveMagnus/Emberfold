@@ -101,7 +101,8 @@ If the summarizer fails or returns an invalid summary while the request still fi
 turn continues unchanged and Emberfold tries again after the request has grown. The same
 applies when the settings changed since the last checkpoint, or when Hermes shortened a
 conversation past `compression.hygiene_hard_message_limit` and left out the checkpoint.
-Hermes then shows the reason.
+Hermes then shows the reason. A clipped request must match the saved tail by identity.
+An altered checkpoint or a concurrent head change requires a fresh transcript.
 
 When even the newest messages exceed the safe input limit, automatic compaction leaves
 every message as it was, reports the real size, and has Hermes show the reason.
@@ -134,12 +135,16 @@ guarantee that paraphrases preserve every nuance.
 The worker reads each new item by itself. It removes a link that the cited text does
 not support, such as a reported resolution without explicit evidence: the earlier item
 stays open and the new item stays as an unlinked record. It leaves out an item whose
-sources are unknown or contradict it. A retry tells the model what was wrong.
+sources are unknown or contradict it. Completion claims require matching evidence
+for the named task. This check uses identifiers and wording and can miss paraphrases. A retry tells the model what was wrong.
 
 If the update still does not fit, the worker leaves out whole records, observations and
 hypotheses first and the oldest first within a kind. Linked records leave together, so a
 settled item never looks open again. The checkpoint still covers their sources, and recall
-returns them exactly. The result's limitations say when this happened.
+returns them exactly. The result lists the categories and counts omitted. Full summaries and rebuilds
+also keep linked groups together. Decisions, canon and explicit prohibitions stay
+in the summary. If no safe group can leave, SUMMARY_CAPACITY preserves the input
+and reports the limit. Exact protections remain separate from summary wording.
 
 A large pass runs in portions, oldest first. Each portion ends with a complete checkpoint.
 If a later one fails or the time runs short, the pass keeps what it has and the remaining

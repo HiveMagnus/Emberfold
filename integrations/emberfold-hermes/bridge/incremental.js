@@ -63,6 +63,21 @@ function correctionText(item, cited) {
     return item.text + ' Source references in cited excerpts: ' + [...named].join(', ');
 }
 const closing = /\b(?:closed|resolved|completed|fixed|done|settled|finished)\b/iu;
+// Bind evidence to one claim, not to any success word elsewhere in a batch.
+// Without a ticket number, require a shared subject word. Ambiguous closures stay open.
+function supportsClosure(subject, cited) {
+    const tickets = (text) => text.toLowerCase().match(/\b[a-z][\w]*-\d+\b|#\d+\b/gu) ?? [];
+    const ids = tickets(subject);
+    const words = (text) => (text.toLowerCase().match(/[\p{L}\d_-]{3,}/gu) ?? [])
+        .filter(word => !closing.test(word) && !/^(?:the|and|for|this|that|was|has|been|task|issue|ticket|open|pending|check|please|still|reported|work|with|from|now)$/u.test(word));
+    const terms = words(subject);
+    const relevant = cited.flatMap(e => e.text.split(/[.!?;\n]+/u)).filter(sentence => ids.length ? ids.some(id => tickets(sentence).includes(id)) : words(sentence).some(word => terms.includes(word)));
+    return relevant.length > 0 && !relevant.some(contradictsClosure) && relevant.some(sentence => {
+        const named = tickets(sentence);
+        return closing.test(sentence) && !/\b(?:if|when|unless|should|could|would|might|may|must|will|once)\b/iu.test(sentence) &&
+            (!ids.length || ids.every(id => named.includes(id)) && named.every(id => ids.includes(id)));
+    });
+}
 /**
  * Reads each new item by itself, so one unsupported item does not cost the others.
  *
@@ -90,16 +105,18 @@ export function additions(text, previous, excerpts, earlier) {
             reason = 'out of order change';
             continue;
         }
-        const supported = cited.some(e => closing.test(e.text) && !contradictsClosure(e.text));
+        const claimsClosure = closing.test(item.text) && !contradictsClosure(item.text);
+        const supported = (id) => supportsClosure(known.get(id).text, cited);
         // The item claims a closure that its own sources deny.
-        if (item.resolves.length && !supported && !contradictsClosure(item.text) && cited.some(e => contradictsClosure(e.text))) {
+        if (claimsClosure && (!supportsClosure(item.text, cited) ||
+            [...item.resolves, ...item.supersedes].some(id => known.has(id) && !supported(id)))) {
             reason = 'closure contradicted by its evidence';
             continue;
         }
         // Links point only to earlier items, so they cannot form a cycle.
         const linkable = (id) => known.has(id) && !(late && prior.has(id));
         const supersedes = item.supersedes.filter(linkable);
-        const resolves = item.resolves.filter(id => linkable(id) && supported && known.get(id).kind === 'open_item' &&
+        const resolves = item.resolves.filter(id => linkable(id) && supported(id) && known.get(id).kind === 'open_item' &&
             item.epistemic_status !== 'unresolved' && item.kind !== 'open_item' && !contradictsClosure(item.text) && !supersedes.includes(id));
         unlinked += item.supersedes.length + item.resolves.length - supersedes.length - resolves.length;
         // A reused ID would change an existing item. Keep that item and record this one separately.
@@ -141,13 +158,17 @@ export function makeRoom(previous, added, sources, budget) {
         if (!targets.has(item.id))
             rank.set(root(item.id), Math.max(rank.get(root(item.id)) ?? 0, importance[item.kind]));
     const groups = [...rank].sort((left, right) => left[1] - right[1]).map(([id]) => id);
+    const required = new Set(all.filter(item => item.kind === 'decision' || item.kind === 'canon' ||
+        /\b(?:must not|never|do not|prohibited|forbidden)\b/iu.test(item.text)).map(item => root(item.id)));
     const removed = new Set();
-    for (const id of groups.slice(0, -1)) {
+    for (const id of required.size ? groups : groups.slice(0, -1)) {
+        if (required.has(id))
+            continue;
         removed.add(id);
         const keep = (item) => !removed.has(root(item.id));
         const before = { items: previous.items.filter(keep) };
         const updates = added.filter(keep);
-        const omitted = all.length - before.items.length - updates.length;
+        const omitted = all.filter(item => !keep(item));
         const items = [...before.items, ...updates];
         if (fits(items, budget))
             return { summary: validateSummary({ items }, sources, previous), omitted };
@@ -199,7 +220,7 @@ export function packObservations(previous, added, sources, budget) {
     const updates = fits([...prior, ...added], budget) ? added : pack(added, prior, budget);
     const items = [...prior, ...updates];
     if (items.length > 64)
-        invalid('no space for additional items');
+        return null;
     return fits(items, budget) ? validateSummary({ items }, sources, previous) : null;
 }
 function pack(rows, other, budget) {
