@@ -35,7 +35,8 @@ OVER_BUDGET = "the newest messages and protected content alone exceed the safe i
 FINISH_SECONDS = 10  # Kept free after an optional summarizer call, so the pass can still publish what it has.
 # Failures that change nothing. An automatic pass reports them and lets a fitting turn continue.
 CONTINUE_REASONS = {
-    "CHECKPOINT_HEAD_CHANGED": "this request does not carry the current Emberfold checkpoint. Hermes can leave it out when a conversation "
+    "SUMMARY_CAPACITY": "summary capacity reached. Keep this context and increase the summary budget or start a follow-up session",
+    "CHECKPOINT_OMITTED": "this request does not carry the current Emberfold checkpoint. Hermes can leave it out when a conversation "
                                "is longer than compression.hygiene_hard_message_limit",
     "POLICY_CHANGED": "the Emberfold settings changed since the last checkpoint. Run hermes emberfold rebuild for this session",
     "INVALID_SUMMARY": "the summarizer returned no usable summary",
@@ -677,6 +678,8 @@ class EmberfoldEngine(ContextEngine):
                 result = self.llm.complete(messages=params["messages"], **options)
         except ValueError as error:
             if not str(error).startswith("Plugin LLM structured output did not match schema:"):
+                if optional:
+                    return {"stopped": True}
                 raise EmberfoldError("PROVIDER_FAILED: host-owned summarization did not complete") from None
             # Let the worker reject the candidate and apply its bounded retry.
             return {"invalid_summary": True}
@@ -802,7 +805,16 @@ class EmberfoldEngine(ContextEngine):
         if checkpoint and checkpoint["namespace"] != self.namespace:
             raise EmberfoldError("CHECKPOINT_INVALID: conversation mismatch")
         if self._has_store and checkpoint != checkpoint_in(active):
-            raise EmberfoldError("CHECKPOINT_HEAD_CHANGED")
+            # A clipped tail contains neither the committed row nor another checkpoint.
+            # A different projection or a concurrently advanced head needs a fresh read.
+            if checkpoint is None and not force and not rebuild and not any(
+                    row.get("message_uid") in committed or row.get("_compressed_summary")
+                    or str(row.get("content", "")).startswith(WARNING + MARKER) for row in messages):
+                tail = [row.get("message_uid") for row in messages if row.get("role") != "system" and row.get("message_uid")]
+                saved = [row.get("message_uid") for row in active if row.get("role") != "system"]
+                if tail and saved[-len(tail):] == tail:
+                    raise EmberfoldError("CHECKPOINT_OMITTED")
+            raise EmberfoldError("CHECKPOINT_HEAD_CHANGED: reload the current conversation")
         if handoff and not rebuild and handoff["adapter_policy_sha256"] != digest(self.settings):
             raise EmberfoldError("POLICY_CHANGED: rebuild explicitly from originals")
         live = [message for message in messages if message["role"] != "system" and

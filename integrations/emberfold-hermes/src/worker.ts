@@ -75,29 +75,6 @@ const PromptBatchSchema = z.looseObject({
   rejected_candidate: z.string().optional(),
   validation_error: z.string().optional()
 });
-const priority: Record<Summary['items'][number]['kind'], number> = {
-  correction: 0, open_item: 1, decision: 2, canon: 3,
-  behavior_change: 4, status: 5, observation: 6, hypothesis: 7
-};
-
-/** Select intact items. A relationship and its transitive targets stay together. */
-function fitSummary(summary: Summary, budget: number): Summary | null {
-  const byId = new Map(summary.items.map(item => [item.id, item]));
-  const includeTargets = (id: string, selected: Set<string>): void => {
-    if (selected.has(id)) return;
-    selected.add(id);
-    const item = byId.get(id)!; // validateSummary establishes that every target exists.
-    for (const target of [...item.supersedes, ...item.resolves]) includeTargets(target, selected);
-  };
-  let kept = new Set<string>();
-  for (const item of [...summary.items].sort((left, right) => priority[left.kind] - priority[right.kind])) {
-    const next = new Set(kept);
-    includeTargets(item.id, next);
-    if (tokenEstimate({ items: summary.items.filter(candidate => next.has(candidate.id)) }) <= budget) kept = next;
-  }
-  return kept.size ? { items: summary.items.filter(item => kept.has(item.id)) } : null;
-}
-
 /** Reads each item by itself, so one malformed item does not hide the others. */
 function readSummary(value: unknown): { raw: Summary; malformed: number } {
   const whole = SummarySchema.safeParse(value);
@@ -468,7 +445,13 @@ async function main(): Promise<void> {
   const signal = AbortSignal.timeout(request.timeout_ms);
   let served: { provider: string; model: string } | null = null;
   let receivedSummary = false;
-  let omittedSummaryItems = 0;
+  const omissions = new Map<string, number>();
+  const fit = (previous: Summary, added: Summary['items']): Summary => {
+    const room = makeRoom(previous, added, seenSources, summaryBudget);
+    if (!room) throw new Error('SUMMARY_CAPACITY: no safe group can be omitted');
+    for (const item of room.omitted) omissions.set(item.kind, (omissions.get(item.kind) ?? 0) + 1);
+    return room.summary;
+  };
   let repairedSummaryItems = 0;
   let unlinkedSummaryItems = 0;
   let rejection: string | null = null;
@@ -574,7 +557,7 @@ async function main(): Promise<void> {
         }
         const items = [...batch.previous.items, ...added];
         if (fits(items, summaryBudget)) return canonical(validateSummary({ items }, seenSources, batch.previous));
-        const packed = items.length <= 64 ? packObservations(batch.previous, added, seenSources, summaryBudget) : null;
+        const packed = packObservations(batch.previous, added, seenSources, summaryBudget);
         if (packed) return canonical(packed);
         // Prefer shorter wording over fewer records. Allow one bounded rewrite of prior prose, with no access to change
         // new items or assign links. Its two calls run at most once per pass, because the user waits for them.
@@ -591,10 +574,7 @@ async function main(): Promise<void> {
           }
         }
         // A full summary must not end compaction for the rest of the conversation.
-        const room = makeRoom(batch.previous, added, seenSources, summaryBudget);
-        if (!room) throw new Error('INVALID_SUMMARY: checkpoint exceeds summary budget');
-        omittedSummaryItems += room.omitted;
-        return canonical(room.summary);
+        return canonical(fit(batch.previous, added));
       }
       const result = { text: await generate(renderInput(input.prompt), summaryContract(), input.output_tokens, 'full') };
       try {
@@ -614,11 +594,9 @@ async function main(): Promise<void> {
           repairedSummaryItems += malformed + restored.items.length - valid.items.length;
         }
         if (tokenEstimate(valid) <= summaryBudget) return canonical(valid);
-        const fitted = fitSummary(valid, summaryBudget);
-        if (!fitted) return result.text;
-        omittedSummaryItems += valid.items.length - fitted.items.length;
-        return canonical(fitted);
-      } catch {
+        return canonical(fit({ items: [] }, valid.items));
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('SUMMARY_CAPACITY:')) throw error;
         // Let the core's bounded repair handle malformed or unsupported model output.
         return result.text;
       }
@@ -648,8 +626,8 @@ async function main(): Promise<void> {
       const label = 'Token count is an estimate, not a provider measurement.';
       if (!result.limitations.includes(label)) result.limitations.push(label);
     }
-    if (omittedSummaryItems)
-      result.limitations.push('Fitted valid summary items to the checkpoint budget while keeping their source references and relationships intact. Recall still returns the sources of the items left out.');
+    if (omissions.size)
+      result.limitations.push('Fitted valid summary items to the checkpoint budget while keeping their source references and relationships intact. Recall still returns the sources of the items left out. Omitted ' + [...omissions].map(([kind, n]) => n + ' ' + kind).join(', ') + '.');
     if (unlinkedSummaryItems)
       result.limitations.push('Removed summary links without support in their sources. The linked items stay as they were.');
     if (repairedSummaryItems)
