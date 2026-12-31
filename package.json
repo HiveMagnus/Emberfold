@@ -13,7 +13,7 @@
     "pretest": "npm run build",
     "test": "vitest run",
     "hermes:build": "tsc -p integrations/emberfold-hermes/tsconfig.json",
-    "hermes:test": "npm run hermes:build && python3 -m unittest discover -s integrations/emberfold-hermes/tests -v",
+    "hermes:test": "npm run hermes:build && python3 -m unittest discover -s integrations/emberfold-hermes/tests -v && python3 -m unittest discover -s scripts -p test_recovery_experiment.py -v",
     "hermes:pack": "node scripts/hermes-package-check.mjs",
     "lint": "eslint packages test scripts integrations/emberfold-hermes/src",
     "contracts:write": "node scripts/contracts.mjs --write",

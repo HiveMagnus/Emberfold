@@ -10,8 +10,8 @@ your memory provider, change tool permissions, or require an Emberfold account.
 Use a configured Hermes installation with the context-engine and plugin LLM
 interfaces. The first verified runtime is Hermes `cabaf053b5b42885a9b11827925473748e54b090`.
 Install Node `^24.22.3` or `^26.13.1`. No root privileges or Docker are required.
-Replace `RELEASE_COMMIT` with the full commit in the installation command published
-with [plugin 0.3.3](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.3.3).
+Replace `RELEASE_COMMIT` with the full commit from your selected
+[Hermes plugin release](https://github.com/HiveMagnus/Emberfold/releases).
 
 ```bash
 hermes plugins install HiveMagnus/Emberfold/integrations/emberfold-hermes --ref RELEASE_COMMIT --enable
@@ -19,8 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This pins [plugin 0.3.3](https://github.com/HiveMagnus/Emberfold/releases/tag/hermes-v0.3.3),
-which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
+This guide covers Hermes plugin 0.4.0, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
 Node dependency question during installation. If dependencies were skipped, run
@@ -56,6 +55,15 @@ before promotion.
 
 `last_compaction` records the most recent attempt's outcome, elapsed time,
 tokenizer and summarizer call counts, and a bounded error code if it failed.
+Its `summary_rejections` counts rejected responses by stage and reason, including
+a failed first attempt followed by a successful repair. For example,
+`incremental.output_limit` counts replies explicitly cut off by the provider or
+unparseable replies whose reported output usage reached the configured limit.
+Without either signal, a broken response is classified as `empty` or
+`invalid_json`. Other categories cover schema, source, closure, chronology and
+identity errors. No candidate text, excerpts or provider error messages are
+written to this record.
+
 A prepared candidate still needs Hermes's commit. Inspect the session to
 confirm which checkpoint Hermes committed.
 
@@ -132,11 +140,38 @@ used. It assigns fresh identities to changed bodies and updates dependent links.
 Citations, protected text and metadata stay under host control. Model review cannot
 guarantee that paraphrases preserve every nuance.
 
-The worker reads each new item by itself. It removes a link that the cited text does
-not support, such as a reported resolution without explicit evidence: the earlier item
-stays open and the new item stays as an unlinked record. It leaves out an item whose
-sources are unknown or contradict it. Completion claims require matching evidence
-for the named task. This check uses identifiers and wording and can miss paraphrases. A retry tells the model what was wrong.
+The worker checks a completion claim against its cited sources, then checks each
+proposed link separately. A receipt for one job can resolve that job even if the
+model also tries to replace the status of the whole batch. The worker keeps the
+receipt and any supported links, leaves the batch status unchanged and reports
+the removed links. Citing another ticket's receipt alongside it cannot resolve
+that ticket through an item naming only the first one. If the claim itself says the whole batch completed, that same
+receipt cannot support it and the worker omits the claim. This check uses
+identifiers and wording and can miss paraphrases. A retry tells the model what
+was wrong.
+
+A summary of several attempts can omit the last trace code even when it cites
+the result. For new observations and status items in full or incremental
+summaries, the worker checks the latest cited tool result in source order. If
+its JSON `output` and the item name the same single ticket (for example,
+`TASK-8` or `#123`), the worker can append a missing labelled trace of 8–32
+hexadecimal characters. It copies the code exactly and leaves the citations,
+links and historical status unchanged. A trace identifies a reported result
+and does not establish completion.
+
+The worker skips ambiguous or conflicting labels, packed observations and
+previously committed items. It never substitutes an earlier attempt's trace.
+It adds the code only when the item and the fitted summary still fit their
+limits. Use exact recall when a code is absent or needs verification.
+
+A response that hits an explicit generation limit is discarded, even when the
+last bytes happen to form valid JSON. The single repair attempt uses the same
+evidence, schema, provider route, token limits and deadline. After an output
+cutoff it asks for shorter facts grouped by subject, with final outcomes,
+identifiers and uncertainty intact. It never tries to complete an unfinished
+JSON fragment. A failed repair cannot replace the committed checkpoint. If a
+later portion fails, earlier validated portions can still be retained as described
+below.
 
 If the update still does not fit, the worker leaves out whole records, observations and
 hypotheses first and the oldest first within a kind. Linked records leave together, so a
@@ -183,6 +218,26 @@ run `/compress` in that session to execute it through Hermes's normal commit pat
 It does not directly edit the transcript or claim publication before that commit.
 The read-only `emberfold_recall` model tool recovers at most 16 cited messages
 and 64 KiB from the current conversation, never arbitrary files or URLs.
+
+Use `{"message_ids":["source-id"]}` for specific sources. To narrow a recovery
+check, use `{"uncertain_effects":true}` alone. The tool searches the validated
+checkpoint sources for explicit unknown or partial effects, including recorded
+timeouts and structured completion-unknown errors. A skipped call, a denial,
+a nonzero exit or a mention of a timeout in ordinary output alone does not qualify.
+If the selected messages exceed 64 KiB, the tool returns `RECALL_OUTPUT_LIMIT`
+with the selected `message_ids` and `uncertain_result_ids`. Request a smaller
+subset by ID. A single oversized message may still exceed the limit.
+
+The result includes up to eight recent marked results and their original calls,
+with shared call messages included once and reasoning omitted. Use
+`uncertain_result_ids` to identify the results and `older_matches` to see how
+many earlier matches were left out. A parallel call message can also name other
+operations. Only the listed results matched.
+
+These are historical leads. Review later evidence and the current request before
+making a read-only check of an unresolved effect. An empty list cannot establish
+success or failure. The tool cannot authorize retries, dispatch external checks
+or constrain other tools.
 
 ## Configuration and limits
 

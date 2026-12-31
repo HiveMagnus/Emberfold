@@ -62,11 +62,11 @@ function correctionText(item, cited) {
         return item.text;
     return item.text + ' Source references in cited excerpts: ' + [...named].join(', ');
 }
+const tickets = (text) => text.toLowerCase().match(/\b[a-z][\w]*-\d+\b|#\d+\b/gu) ?? [];
 const closing = /\b(?:closed|resolved|completed|fixed|done|settled|finished)\b/iu;
 // Bind evidence to one claim, not to any success word elsewhere in a batch.
 // Without a ticket number, require a shared subject word. Ambiguous closures stay open.
 function supportsClosure(subject, cited) {
-    const tickets = (text) => text.toLowerCase().match(/\b[a-z][\w]*-\d+\b|#\d+\b/gu) ?? [];
     const ids = tickets(subject);
     const words = (text) => (text.toLowerCase().match(/[\p{L}\d_-]{3,}/gu) ?? [])
         .filter(word => !closing.test(word) && !/^(?:the|and|for|this|that|was|has|been|task|issue|ticket|open|pending|check|please|still|reported|work|with|from|now)$/u.test(word));
@@ -81,9 +81,8 @@ function supportsClosure(subject, cited) {
 /**
  * Reads each new item by itself, so one unsupported item does not cost the others.
  *
- * A schema-valid link must not turn an open issue or policy into a completed task. A link without support in the cited
- * excerpts is removed: the earlier item stays as it was, and the new item stays as an unlinked historical record. An
- * item is left out when its sources are unknown or when they contradict it. `rejected` counts the items left out.
+ * Check the claim and its targets separately. A receipt for one task may resolve that task while leaving
+ * a batch status untouched. `unlinked` counts discarded links on retained items, `rejected` counts omitted items.
  */
 export function additions(text, previous, excerpts, earlier) {
     const refs = new Map(excerpts.map((e, i) => [String(i + 1), e]));
@@ -106,16 +105,22 @@ export function additions(text, previous, excerpts, earlier) {
             continue;
         }
         const claimsClosure = closing.test(item.text) && !contradictsClosure(item.text);
-        const supported = (id) => supportsClosure(known.get(id).text, cited);
-        // The item claims a closure that its own sources deny.
-        if (claimsClosure && (!supportsClosure(item.text, cited) ||
-            [...item.resolves, ...item.supersedes].some(id => known.has(id) && !supported(id)))) {
+        if (claimsClosure && !supportsClosure(item.text, cited)) {
             reason = 'closure contradicted by its evidence';
             continue;
         }
         // Links point only to earlier items, so they cannot form a cycle.
         const linkable = (id) => known.has(id) && !(late && prior.has(id));
-        const supersedes = item.supersedes.filter(linkable);
+        const subjects = new Set(tickets(item.text));
+        const supported = (id) => {
+            const target = known.get(id).text;
+            // Adjacent receipts can support two different completions. Only link
+            // named tickets covered by this particular summary item.
+            if (subjects.size && tickets(target).some(ticket => !subjects.has(ticket)))
+                return false;
+            return supportsClosure(target, cited);
+        };
+        const supersedes = item.supersedes.filter(id => linkable(id) && (!claimsClosure || supported(id)));
         const resolves = item.resolves.filter(id => linkable(id) && supported(id) && known.get(id).kind === 'open_item' &&
             item.epistemic_status !== 'unresolved' && item.kind !== 'open_item' && !contradictsClosure(item.text) && !supersedes.includes(id));
         unlinked += item.supersedes.length + item.resolves.length - supersedes.length - resolves.length;
@@ -123,7 +128,7 @@ export function additions(text, previous, excerpts, earlier) {
         let id = item.id;
         for (let n = 2; known.has(id) || id !== item.id && taken.has(id); n++)
             id = item.id + '-' + n;
-        const added = { ...item, id, supersedes, resolves, historical_status: 'historical_unverified', text: correctionText(item, cited),
+        const added = { ...item, id, supersedes, resolves, historical_status: 'historical_unverified', text: correctionText({ ...item, supersedes }, cited),
             source_message_ids: [...new Set(cited.map(e => e.message_id))] };
         known.set(id, added);
         items.push(added);
@@ -183,6 +188,67 @@ export function makeRoom(previous, added, sources, budget) {
 export function fits(items, budget) {
     return items.length <= 64 && tokenEstimate({ items }) <= budget;
 }
+// A retry summary can cite the final result without mentioning its trace.
+// Read only labelled, bounded identifiers from tool output, never a request,
+// recovery advice, or an approximate match against another task.
+const toolOutput = z.object({ output: z.string() });
+const traceLabel = /\btrace(?:[ _-]?id)?\s*[:=]/iu;
+const traceCodes = /(?:^|[\s(])trace(?:[ _-]?id)?\s*[:=]\s*([a-f0-9]{8,32})(?=$|[\s,;)]|\.(?:\s|$))/giu;
+const traces = (text) => Array.from(text.matchAll(traceCodes), match => match[1]);
+function singleTicket(text) {
+    const ids = new Set(tickets(text));
+    return ids.size === 1 ? [...ids][0] : undefined;
+}
+function citedTrace(text, ticket) {
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    }
+    catch {
+        return;
+    }
+    const output = toolOutput.safeParse(parsed).data?.output;
+    if (!output || singleTicket(output) !== ticket)
+        return;
+    const codes = traces(output);
+    return codes.length === 1 && !traceLabel.test(output.replace(traceCodes, '')) ? codes[0] : undefined;
+}
+export function retainToolTraces(summary, previous, excerpts, budget) {
+    const results = new Map();
+    for (const [index, excerpt] of excerpts.entries()) {
+        if (excerpt.role === 'tool')
+            results.set(excerpt.message_id, index);
+    }
+    if (!results.size)
+        return summary;
+    const prior = new Set(previous.items.map(item => item.id));
+    const items = summary.items.slice();
+    for (const [index, item] of summary.items.entries()) {
+        if (prior.has(item.id) || !['observation', 'status'].includes(item.kind) ||
+            item.text.startsWith('Separate observations in citation order:') || traceLabel.test(item.text))
+            continue;
+        const ticket = singleTicket(item.text);
+        if (!ticket)
+            continue;
+        // Use source order, not the model's citation order. Never substitute an
+        // earlier attempt's trace when the latest cited result is ambiguous.
+        const latest = Math.max(...item.source_message_ids.map(id => results.get(id) ?? -1));
+        const result = excerpts[latest];
+        if (!result || result.start !== 0)
+            continue;
+        const trace = citedTrace(result.text, ticket);
+        if (!trace || item.text.includes(trace))
+            continue;
+        const text = item.text + ' Cited tool trace=' + trace + '.';
+        if (text.length > 4000)
+            continue;
+        items[index] = { ...item, text };
+        // Optional metadata must not displace a fact or trigger a rewrite.
+        if (!fits(items, budget))
+            items[index] = item;
+    }
+    return { items };
+}
 /** The model edits prose only. The host owns citations, epistemic state and the complete relationship graph. */
 export function consolidation(previous, added, budget) {
     const items = previous.items.map(({ id, kind, text, epistemic_status, supersedes, resolves }) => ({ id, kind, text, epistemic_status, supersedes, resolves }));
@@ -190,6 +256,9 @@ export function consolidation(previous, added, budget) {
     return { items, minimum_bytes_to_save: excess * 3 };
 }
 function preservesLiterals(original, text) {
+    // A trace can be entirely lowercase hexadecimal letters, with no digits.
+    if (traces(original).join(',') !== traces(text).join(','))
+        return false;
     // Guard exact values such as issue numbers, versions, paths, dates and quoted passages.
     const literals = /"[^"\n]+"|`[^`\n]+`|[\p{L}\d_.:/-]*\d[\p{L}\d_:/.-]*|[\p{L}_./-]*\/[\p{L}\d_./-]+|\b[A-Z][A-Z_]{2,}\b/gu;
     const tokens = (s) => new Set(Array.from(s.matchAll(literals), match => match[0].replace(/[.]+$/, '')));

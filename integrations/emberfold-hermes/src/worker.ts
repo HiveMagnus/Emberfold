@@ -1,5 +1,5 @@
 import { additions, additionsContract, consolidate, consolidation, editInstructions, editsContract,
-  fits, makeRoom, packObservations, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
+  fits, makeRoom, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { prepareContext, rebuildCheckpoint, checkpointDigest, validateCheckpoint, validateSummary, canonical, sha256, tokenEstimate,
@@ -23,7 +23,7 @@ async function read(): Promise<unknown> {
   if (Buffer.byteLength(line.value) > limit || received > limit * 64) throw new Error('PROTOCOL_LIMIT');
   return JSON.parse(line.value) as unknown;
 }
-async function callback(method: 'summarize' | 'count', params: unknown): Promise<unknown> {
+async function callback(method: 'summarize' | 'count' | 'summary_rejected', params: unknown): Promise<unknown> {
   if (++sequence > 4096) throw new Error('PROTOCOL_LIMIT');
   send({ version: 1, id: sequence, method, params });
   const response = z.object({ version: z.literal(1), id: z.number().int(), result: z.unknown() }).strict().parse(await read());
@@ -57,13 +57,13 @@ const count = async (scope: 'request' | 'summary', messages: CountedMessage[], t
 let summarySchema: unknown;
 const summaryContract = (): unknown => summarySchema ??= z.toJSONSchema(SummarySchema);
 const SummaryReplySchema = z.union([
-  z.object({ text: z.string().max(limit), provider: z.string().min(1), model: z.string().min(1) }).strict(),
+  z.object({ text: z.string().max(limit), output_limit: z.boolean().optional(), provider: z.string().min(1), model: z.string().min(1) }).strict(),
   z.object({ invalid_summary: z.literal(true) }).strict(),
   z.object({ stopped: z.literal(true) }).strict()
 ]);
 const SummaryBatchSchema = z.object({
   previous: z.object({ items: z.array(SummarySchema.shape.items.element) }),
-  excerpts: z.array(z.object({ message_id: z.string(), text: z.string() })),
+  excerpts: z.array(z.object({ message_id: z.string(), role: z.string(), text: z.string(), start: z.number().int().nonnegative() })),
 });
 const PromptBatchSchema = z.looseObject({
   excerpts: z.array(z.looseObject({
@@ -321,7 +321,37 @@ function portions(request: PrepareRequest, parts: string[][]): string[][][] {
   return result;
 }
 
-function summaryPrompt(prompt: string, earlier: ReadonlySet<string>, requests: ReadonlyMap<string, string>, incremental: boolean, rejection: string | null): string {
+// Only these fixed descriptions reach the repair prompt. Never echo a parser error or candidate.
+const repairHints = {
+  output_limit: 'Output limit reached. Start the JSON immediately. Use one short sentence per material result. Omit routine steps and repeated errors. Preserve exact identifiers, final traces, restrictions and unknown effects.',
+  empty: 'The reply was empty. Return a compact JSON object containing items, without commentary.',
+  invalid_json: 'Incomplete or invalid JSON. Return one shorter, complete JSON object with an items array. No prose or code fences.',
+  schema: 'The reply did not match the schema. Use the specified fields and enum values exactly. Cite message IDs as strings.',
+  source: 'INVALID_SUMMARY: unknown excerpt. Cite only message_id strings from the supplied excerpts.',
+  closure: 'INVALID_SUMMARY: closure contradicted by its evidence. Leave unsupported tasks unresolved.',
+  chronology: 'Older evidence cannot reopen a task. Report the historical observation only.',
+  identity: 'Use unique item IDs. Keep previous items unchanged and link only to existing targets without cycles.'
+};
+type Rejection = keyof typeof repairHints;
+
+function rejectionFor(error: unknown, text: string): Rejection {
+  if (error instanceof SyntaxError) return text.trim() ? 'invalid_json' : 'empty';
+  if (error instanceof Error) {
+    switch (error.message) {
+      case 'INVALID_SUMMARY: unknown excerpt':
+      case 'INVALID_SUMMARY: absent source reference': return 'source';
+      case 'INVALID_SUMMARY: closure contradicted by its evidence': return 'closure';
+      case 'INVALID_SUMMARY: out of order change': return 'chronology';
+      case 'INVALID_SUMMARY: absent relationship target':
+      case 'INVALID_SUMMARY: duplicate item ID':
+      case 'INVALID_SUMMARY: existing item identity was changed':
+      case 'INVALID_SUMMARY: cyclic relationship': return 'identity';
+    }
+  }
+  return 'schema';
+}
+
+function summaryPrompt(prompt: string, earlier: ReadonlySet<string>, requests: ReadonlyMap<string, string>, incremental: boolean, rejection: Rejection | null): string {
   const { rejected_candidate, validation_error, excerpts, ...batch } = PromptBatchSchema.parse(JSON.parse(prompt) as unknown);
   void rejected_candidate;
   // Keep a useful preview for ordinary tool calls while bounding the total
@@ -342,7 +372,10 @@ function summaryPrompt(prompt: string, earlier: ReadonlySet<string>, requests: R
     ...(update ? { instruction: updateInstructions, previous: update.previous, excerpts: update.excerpts } : {}),
     ...(continuing.length ? { continuing_requests: continuing, continuing_note: 'Some excerpts are finished steps of these requests, which stay in the conversation word for word. Record what those steps found, changed or ruled out, with exact names, paths and values, so the work continues without repeating them. Say that the step was already done. Do not record the request itself, and cite only excerpt message IDs.' } : {}),
     ...(evidence.some(excerpt => earlier.has(excerpt.message_id)) ? { chronology: 'Excerpts marked older_than_previous come from before the previous items. They never correct, supersede or reopen a previous item. Later messages may already have settled anything they leave open, so do not record their requests, questions or pending work as open items.' } : {}),
-    ...(validation_error ? { validation_error: detail ?? rejection ?? 'The response failed summary validation.' } : {}) });
+    ...(validation_error ? {
+      validation_error: rejection ? repairHints[rejection] : detail ?? 'The response failed summary validation.',
+      ...(incremental ? { repair_instruction: 'Regenerate only the additions from the same excerpts. Do not repeat prior items or include historical_status.' } : {})
+    } : {}) });
 }
 
 /** The time left in this operation. `optional` marks work that a pass can do without, and `more` that portions follow. */
@@ -454,7 +487,7 @@ async function main(): Promise<void> {
   };
   let repairedSummaryItems = 0;
   let unlinkedSummaryItems = 0;
-  let rejection: string | null = null;
+  let rejection: Rejection | null = null;
   const began = performance.now();
   let slowest = 0;
   const clock: Clock = { optional: false, more: false,
@@ -481,8 +514,19 @@ async function main(): Promise<void> {
     { role: 'user', content: body }
   ];
   const renderInput = (prompt: string): ChatMessage[] => {
-    const { previous } = SummaryBatchSchema.parse(JSON.parse(prompt) as unknown);
+    const parsed = JSON.parse(prompt) as unknown;
+    const { previous } = SummaryBatchSchema.parse(parsed);
     const updating = incremental(previous);
+    if (rejection === 'output_limit' && PromptBatchSchema.parse(parsed).validation_error) {
+      // A repeat of the verbose prompt tends to hit the same ceiling, especially on reasoning models.
+      const shape = updating ? 'Return only new items. The caller keeps the previous items unchanged.' :
+        'Preserve previous items exactly. Include historical_status historical_unverified.';
+      return messagesFor(shape + ' Output space is tight. Minimize planning and start the JSON immediately. ' +
+        'Write short facts, grouped by subject. Combine attempts with their final outcome and cite the direct evidence. ' +
+        'Skip routine checks, boilerplate and repeated notices. Keep identifiers, traces, corrections, constraints and unresolved effects. ' +
+        'Use short unique IDs. Link a resolution only to a task explicitly completed by its own evidence.',
+        summaryPrompt(prompt, earlier, requests, updating, rejection), updating ? additionsContract : summaryContract());
+    }
     const crowded = updating && (tokenEstimate(previous) >= summaryBudget * 0.75 || previous.items.length >= 48);
     const instructions = updating
       ? 'The caller retains previous items verbatim. Return additions only. Use supersedes for every explicit correction of a previous value, and resolves when an earlier open task is explicitly closed. Reference the exact previous id. Partial progress, open tickets and reaffirmations never close anything. Include each distinct nonroutine result with its own citation, even when reaffirming an existing restriction. Never treat requirements as verified outcomes.'
@@ -513,9 +557,16 @@ async function main(): Promise<void> {
     slowest = Math.max(slowest, performance.now() - started);
     if ('stopped' in result) throw new Error('INVALID_SUMMARY: the summarizer did not finish in time');
     receivedSummary = true;
-    if ('invalid_summary' in result) return '';
+    if ('invalid_summary' in result) {
+      rejection = 'schema';
+      return '';
+    }
     if (served && (served.provider !== result.provider || served.model !== result.model)) throw new Error('SUMMARIZER_ROUTE_CHANGED');
     served = { provider: result.provider, model: result.model };
+    if (result.output_limit) {
+      rejection = 'output_limit';
+      return '';
+    }
     return result.text;
   };
   const boundedCall = async (instructions: string, body: unknown, schema: unknown, maxTokens: number, mode: 'consolidation' | 'review') => {
@@ -525,6 +576,12 @@ async function main(): Promise<void> {
         (measured ?? tokenEstimate([messages, []])) > preparation.policy.summarizer_input_tokens)
       throw new Error('INVALID_SUMMARY: consolidation input exceeds budget');
     return generate(messages, schema, maxTokens, mode);
+  };
+  const reject = async (mode: 'full' | 'incremental', error: unknown, text: string) => {
+    rejection ??= rejectionFor(error, text);
+    await callback('summary_rejected', { mode, reason: rejection });
+    // The core owns the single retry. Never pass rejected text back as a full replacement.
+    return '';
   };
   const adapters: Adapters = { signal, countTokens: (messages, tools) => {
     const key = sha256(canonical([messages, tools]));
@@ -541,24 +598,24 @@ async function main(): Promise<void> {
       input.signal.throwIfAborted();
       const batch = SummaryBatchSchema.parse(JSON.parse(input.prompt) as unknown);
       for (const excerpt of batch.excerpts) seenSources.add(excerpt.message_id);
+      const finish = (summary: Summary) => canonical(retainToolTraces(summary, batch.previous, batch.excerpts, summaryBudget));
+      const messages = renderInput(input.prompt);
+      rejection = null;
       if (incremental(batch.previous)) {
-        const reply = await generate(renderInput(input.prompt), additionsContract, input.output_tokens, 'incremental');
+        const reply = await generate(messages, additionsContract, input.output_tokens, 'incremental');
         let added: Summary['items'];
         try {
           const read = additions(reply, batch.previous, batch.excerpts, earlier);
           added = read.items;
-          rejection = null;
           repairedSummaryItems += read.rejected;
           unlinkedSummaryItems += read.unlinked;
         } catch (error) {
-          // The core retries once against the same evidence. Never parse an invalid delta as a full replacement.
-          rejection = error instanceof Error && error.message.startsWith('INVALID_SUMMARY: ') ? error.message : null;
-          return '';
+          return reject('incremental', error, reply);
         }
         const items = [...batch.previous.items, ...added];
-        if (fits(items, summaryBudget)) return canonical(validateSummary({ items }, seenSources, batch.previous));
+        if (fits(items, summaryBudget)) return finish(validateSummary({ items }, seenSources, batch.previous));
         const packed = packObservations(batch.previous, added, seenSources, summaryBudget);
-        if (packed) return canonical(packed);
+        if (packed) return finish(packed);
         // Prefer shorter wording over fewer records. Allow one bounded rewrite of prior prose, with no access to change
         // new items or assign links. Its two calls run at most once per pass, because the user waits for them.
         if (items.length <= 64 && !clock.more && clock.roomFor(2)) {
@@ -567,16 +624,16 @@ async function main(): Promise<void> {
               editsContract, input.output_tokens, 'consolidation');
             const changes = proposeEdits(edits, batch.previous);
             const review = await boundedCall(reviewInstructions, { changes }, reviewContract, input.output_tokens, 'review');
-            return canonical(consolidate(review, changes, batch.previous, added, seenSources, summaryBudget));
+            return finish(consolidate(review, changes, batch.previous, added, seenSources, summaryBudget));
           } catch (error) {
             const rejected = error instanceof SyntaxError || error instanceof z.ZodError || error instanceof Error && error.message.startsWith('INVALID_SUMMARY:');
             if (!rejected) throw error;
           }
         }
         // A full summary must not end compaction for the rest of the conversation.
-        return canonical(fit(batch.previous, added));
+        return finish(fit(batch.previous, added));
       }
-      const result = { text: await generate(renderInput(input.prompt), summaryContract(), input.output_tokens, 'full') };
+      const result = { text: await generate(messages, summaryContract(), input.output_tokens, 'full') };
       try {
         const { raw, malformed } = readSummary(JSON.parse(result.text) as unknown);
         const restored = restoreRelationshipTargets(raw, batch.previous);
@@ -593,12 +650,11 @@ async function main(): Promise<void> {
           valid = validateSummary(supported, seenSources, batch.previous);
           repairedSummaryItems += malformed + restored.items.length - valid.items.length;
         }
-        if (tokenEstimate(valid) <= summaryBudget) return canonical(valid);
-        return canonical(fit({ items: [] }, valid.items));
+        if (tokenEstimate(valid) <= summaryBudget) return finish(valid);
+        return finish(fit({ items: [] }, valid.items));
       } catch (error) {
         if (error instanceof Error && error.message.startsWith('SUMMARY_CAPACITY:')) throw error;
-        // Let the core's bounded repair handle malformed or unsupported model output.
-        return result.text;
+        return reject('full', error, result.text);
       }
     }
   } };
