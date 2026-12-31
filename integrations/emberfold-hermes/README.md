@@ -89,6 +89,16 @@ request summarizes a bounded portion of the older history. Later exchanges
 remain verbatim in either case. If that work leaves the request over the hard
 limit, Emberfold can retry with more history within the same deadline.
 
+If Hermes reports pressure at the input limit, Emberfold first checks whether
+it can make room for a reply without another summary. When the rendered
+request exceeds the safe input budget, it can omit stored plain-text reasoning
+from older assistant messages in the active replay. The original rows remain
+in Hermes. The current turn, protected messages, structured reasoning, tool
+calls, results and the existing checkpoint stay intact. This path requires a
+fitting result and more than 5% token savings for the same number of messages.
+It does not run during manual compaction or a rebuild. It defers another
+automatic attempt so the model can respond to the current result.
+
 When older exchanges cannot free enough, automatic compaction also summarizes finished
 steps of the running turn. A step is one assistant message with its tool results. The
 turn's request stays word for word, and so do the newest messages within `protect_last_n`.
@@ -112,6 +122,12 @@ applies when the settings changed since the last checkpoint, or when Hermes shor
 conversation past `compression.hygiene_hard_message_limit` and left out the checkpoint.
 Hermes then shows the reason. A clipped request must match the saved tail by identity.
 An altered checkpoint or a concurrent head change requires a fresh transcript.
+
+When Hermes supplies a token count at the input limit and a full summary or
+invalid response prevents automatic compaction, Emberfold reports a refused
+pass to Hermes and keeps the input.
+Hermes still applies its overflow guard. A provider-confirmed overflow or a
+failed manual request can still require intervention.
 
 When even the newest messages exceed the safe input limit, automatic compaction leaves
 every message as it was, reports the real size, and has Hermes show the reason.

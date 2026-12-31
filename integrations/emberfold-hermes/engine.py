@@ -1210,6 +1210,93 @@ class EmberfoldEngine(ContextEngine):
                                                         "structured": callable(getattr(self.llm, "complete_structured", None)),
                                                         "projection": projection, "final_pass": self._unchanged_passes >= 2}
 
+    def _check_publication(self, previous, candidate, live, stored_protections):
+        if load_protections(self.home, self.namespace) != stored_protections:
+            raise EmberfoldError("POLICY_CHANGED: protected passages changed during compaction")
+        if self._has_store:
+            current_head = checkpoint_in(self._originals(False))
+            if current_head != previous:
+                raise EmberfoldError("CHECKPOINT_HEAD_CHANGED")
+            if candidate:
+                self._run("validate", {"checkpoint": candidate, "history": self._covered_sources(candidate, live),
+                                      "namespace": self.namespace})
+        if self._has_store and self.home == home_path() and settings_from(read_config()) != self.settings:
+            raise EmberfoldError("POLICY_CHANGED: active configuration changed during compaction")
+
+    def _count_rendered(self, messages, request, reasoning):
+        rendered = [as_sent(row, reasoning) for row in messages]
+        if request["instructions"] and not any(row["role"] == "system" for row in rendered):
+            rendered.insert(0, {"role": "system", "content": request["instructions"]})
+        return self._run("count", {"messages": rendered, "tools": request["tools"]})
+
+    def _reduce_replay(self, messages, active, request, reasoning, plan, stored_protections, started):
+        """Free room for a reply without asking a saturated summary to absorb more evidence."""
+        # Use only persisted text from earlier turns. Never touch structured reasoning,
+        # the current request, the protected ends, tool payloads or checkpoint sources.
+        stored = {m["message_uid"]: m for m in active if m.get("message_uid")}
+        current = next((i for i in reversed(range(len(messages))) if messages[i]["role"] == "user"), 0)
+        end = min(current, len(messages) - max(self.protect_last_n, SHORTEST_TAIL))
+        protected = {span["message_id"] for span in request["protected"]}
+        opening = [m.get("message_uid") for m in messages if m["role"] != "system"][:self.protect_first_n]
+        protected.update(opening)
+        omit = set()
+        for row in messages[:max(0, end)]:
+            mid = row.get("message_uid")
+            if (mid not in reasoning or mid in protected or mid not in stored
+                    or row.get("reasoning_details") or row.get("codex_reasoning_items") or row.get("codex_message_items")
+                    or not (row.get("content") or row.get("tool_calls"))):
+                continue
+            if all(isinstance(row.get(k), (str, type(None))) and row.get(k) == stored[mid].get(k)
+                   for k in ("reasoning", "reasoning_content")):
+                omit.add(mid)
+        if not omit:
+            return None
+        # The core validates sources, tools and protections. Compare like-for-like
+        # renderings: a core dry run can include protected passages separately.
+        check = self._run("prepare", {**request, "dry_run": True}, reasoning=reasoning, plan=plan)
+        if check["fits"]:
+            return None
+        initial = self._count_rendered(messages, request, True)
+        before = initial["tokens"]
+        limit = check["tokens"]["max_input_tokens"]
+        if before <= limit:
+            return None
+        output = copy.deepcopy(messages)
+        for row in output:
+            mid = row.get("message_uid")
+            if mid in omit:
+                row.pop("reasoning_content", None)
+                row.pop("reasoning", None)
+            elif stored.get(mid, {}).get("_compressed_summary"):
+                # A gateway projection may have stripped the flag or exact passages.
+                row["content"] = stored[mid]["content"]
+                row["_compressed_summary"] = True
+                row["_compressed_summary_has_user_turn"] = True
+        previous = request["checkpoint"]
+        if handoff_in(output) != handoff_in(active):
+            raise EmberfoldError("CHECKPOINT_HEAD_CHANGED")
+        count = self._count_rendered(output, request, True)
+        # Hermes requires more than 5% savings for progress with the same row count.
+        if (count["method"] != initial["method"] or count["tokens"] > limit or count["tokens"] >= before * 0.95
+                or self.settings["require_measured_tokens"] and count["method"] != "provider"):
+            return None
+        self._check_publication(previous, previous, [], stored_protections)
+        self.last_result = {"compacted": True, "method": "reduced_reasoning_replay", "tokens_before": before,
+                            "tokens": count["tokens"], "token_method": count["method"], "reasoning_messages": len(omit),
+                            "generation": previous["generation"] if previous else None, "summarizer_usage": self._summary_usage,
+                            "latency_ms": round((time.monotonic() - started) * 1000),
+                            "limitations": sorted(self._token_limitations | {
+                                "Earlier assistant reasoning omitted from replay. Original messages and checkpoint retained."})}
+        if limits := window_limits(self.settings, self.context_length, request["budget"]["output_reserve_tokens"]):
+            self.last_result.update(window=limits, target_reached=count["tokens"] <= limits["target_tokens"])
+        self.last_error = None
+        self._last_compression_made_progress = True
+        self.compression_count += 1
+        # Let the tool result reach the model before another automatic summary attempt.
+        self._retry_above = min(limit, count["tokens"] + max(1, before // 20))
+        self._unchanged_passes = 0
+        return output
+
     def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context="", bypass_cooldown=False, **kwargs):
         with self._lock:
             started = time.monotonic()
@@ -1222,6 +1309,8 @@ class EmberfoldEngine(ContextEngine):
             self._last_compression_made_progress = self._last_compress_aborted = False
             self._last_summary_error = before = before_method = None
             outcome = "failed"
+            limit = self.context_length - self.settings["output_reserve_tokens"] - self.settings["safety_tokens"]
+            intent = None
             try:
                 if self._detached and not force:
                     # A checkpoint needs a conversation and its stored originals, and this fork has neither.
@@ -1245,12 +1334,20 @@ class EmberfoldEngine(ContextEngine):
                 if host_overflow:
                     self._token_limitations.add("Hermes's hard context guard required an additional compaction pass.")
                 stored_protections = load_protections(self.home, self.namespace)
-                request, live, tools, pending, reasoning, plan = self._prepare(
+                request, live, _, pending, reasoning, plan = self._prepare(
                     messages, force or bypass_cooldown or host_overflow, rebuild=bool(intent), active=active)
                 before_head = request["checkpoint"] and request["checkpoint"]["id"]
                 if intent and (intent.get("expected_head") != before_head or intent.get("settings_sha256") != digest(self.settings)):
                     raise EmberfoldError("REBUILD_STALE: inspect the current head and queue a new rebuild")
                 self._focus_topic = str(focus_topic or "")[:2000]
+                budget = request["budget"]
+                limit = budget["context_tokens"] - budget["output_reserve_tokens"] - budget["safety_tokens"]
+                if (not force and not intent and self._has_store and reasoning
+                        and (bypass_cooldown or type(current_tokens) is not int or current_tokens >= limit)):
+                    reduced = self._reduce_replay(messages, active, request, reasoning, plan, stored_protections, started)
+                    if reduced is not None:
+                        outcome = "prepared"
+                        return reduced
                 result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning, handoff=plan.pop("handoff"), plan=plan)
                 candidate = result["candidate_checkpoint"]
                 before, before_method = result.get("tokens_before"), result.get("tokens", {}).get("method")
@@ -1291,31 +1388,19 @@ class EmberfoldEngine(ContextEngine):
                     handoff = {"role": "assistant", "content": "\n".join(filter(None, [record, passages(candidate).strip()])),
                                "_compressed_summary": True, "_compressed_summary_has_user_turn": True}
                     output = [*systems, handoff, *tail]
-                    rendered = [as_sent(message, bool(reasoning)) for message in output]
-                    if not systems and request["instructions"]:
-                        rendered.insert(0, {"role": "system", "content": request["instructions"]})
-                    return output, self._run("count", {"messages": rendered, "tools": tools})
+                    return output, self._count_rendered(output, request, bool(reasoning))
 
                 output, counted = render(hints)
                 # Optional cues must not prevent progress or force another pass just to reach the target.
-                limit = min(result["tokens"]["max_input_tokens"], (before or math.inf) - 1)
+                hint_limit = min(result["tokens"]["max_input_tokens"], (before or math.inf) - 1)
                 target = plan.get("window", {}).get("target", math.inf)
-                if hints and counted["tokens"] > min(limit, target):
+                if hints and counted["tokens"] > min(hint_limit, target):
                     bare, measured = render([])
-                    if counted["tokens"] > limit or measured["tokens"] <= target:
+                    if counted["tokens"] > hint_limit or measured["tokens"] <= target:
                         hints, output, counted = [], bare, measured
                 if counted["tokens"] > result["tokens"]["max_input_tokens"]:
                     raise EmberfoldError("CONTEXT_BUDGET_EXCEEDED: final rendered handoff cannot fit")
-                if load_protections(self.home, self.namespace) != stored_protections:
-                    raise EmberfoldError("POLICY_CHANGED: protected passages changed during compaction")
-                if self._has_store:
-                    current_head = checkpoint_in(self._originals(False))
-                    if (current_head and current_head["id"]) != before_head:
-                        raise EmberfoldError("CHECKPOINT_HEAD_CHANGED")
-                    self._run("validate", {"checkpoint": candidate, "history": self._covered_sources(candidate, live),
-                                          "namespace": self.namespace})
-                if self._has_store and self.home == home_path() and settings_from(read_config()) != self.settings:
-                    raise EmberfoldError("POLICY_CHANGED: active configuration changed during compaction")
+                self._check_publication(previous, candidate, live, stored_protections)
                 self.last_result = {"compacted": True, "tokens": counted["tokens"], "token_method": counted["method"],
                                     "tokens_before": result.get("tokens_before"),
                                     "generation": candidate["generation"], "protected_spans": result["protected_spans_verified"],
@@ -1339,7 +1424,6 @@ class EmberfoldEngine(ContextEngine):
                 code = str(error).split(":", 1)[0]
                 self.last_error = code if isinstance(error, EmberfoldError) and re.fullmatch(r"[A-Z_]{1,64}", code) else "COMPACTION_FAILED"
                 logger.warning("Emberfold compaction failed (%s)", self.last_error)
-                limit = self.context_length - self.settings["output_reserve_tokens"] - self.settings["safety_tokens"]
                 if (self.last_error in {"PROVIDER_FAILED", "COMPACTION_TIMEOUT"} and not force and not bypass_cooldown
                         and type(current_tokens) is int and current_tokens < limit):
                     # The summarizer is unavailable and the request still fits. Continue the turn and try again as it grows.
@@ -1353,9 +1437,11 @@ class EmberfoldEngine(ContextEngine):
                     self._last_compress_aborted, self._last_summary_error = True, OVER_BUDGET
                     self._defer_retry(current_tokens)
                     return messages
-                if (not force and not bypass_cooldown and self.last_error in CONTINUE_REASONS
-                        and type(current_tokens) is int and current_tokens < limit):
-                    # Nothing was changed and the request still fits. Hermes shows the reason and the turn goes on.
+                if (not force and not intent and not bypass_cooldown and self.last_error in CONTINUE_REASONS
+                        and type(current_tokens) is int and (current_tokens < limit
+                        or self.last_error in {"SUMMARY_CAPACITY", "INVALID_SUMMARY"})):
+                    # A refused summary is a failed pass, even at the input boundary.
+                    # Preserve the turn and let Hermes apply its own overflow guard.
                     self.last_result = {"compacted": False, **self._host_tokens(current_tokens), "limitations": [CONTINUE_REASONS[self.last_error]]}
                     self._last_compress_aborted, self._last_summary_error = True, CONTINUE_REASONS[self.last_error]
                     self._defer_retry(current_tokens)

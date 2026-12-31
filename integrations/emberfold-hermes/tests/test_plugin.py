@@ -391,6 +391,107 @@ class EngineTests(unittest.TestCase):
         module.reasoning_replay_route = lambda *route: types.SimpleNamespace(carriers=carriers, pad=pad)
         return patch.dict(sys.modules, {module.__name__: module})
 
+    def test_replay_relief_keeps_tool_timeout_and_whole_current_turn_without_a_summary(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.context_length = 17000
+        self.engine.protect_first_n = 3
+        self.engine.protect_last_n = 6
+        messages[5]["reasoning_details"] = [{"signature": "opaque"}]
+        messages[7]["codex_reasoning_items"] = ["opaque"]
+        messages.extend(self.long_turn(0, 4, request="Check the previous attempt."))
+        messages[-1].update(content='{"timed_out":true}', effect_disposition="unknown")
+        messages[-8]["reasoning_content"] = "Current tool reasoning."
+        self.database.commit(messages)
+        before = copy.deepcopy(messages)
+        self.llm.fail = True
+        with tokenizer:
+            output = self.engine.compress(messages, current_tokens=17000)
+        status = self.engine.last_result
+        self.assertEqual(status["method"], "reduced_reasoning_replay")
+        self.assertLess(status["tokens"], status["tokens_before"] * 0.95)
+        self.assertLessEqual(status["tokens"], 17000 - 2048)
+        self.assertFalse(self.engine.should_compress(status["tokens"]))
+        self.assertTrue(self.engine.should_compress(17000 - 2048))
+        self.assertTrue(self.engine._last_compression_made_progress)
+        self.assertEqual(self.llm.calls, 0)
+        self.assertEqual(before, messages)
+        self.assertEqual(output[:3], before[:3])
+        self.assertEqual(output[5], before[5])
+        self.assertEqual(output[7], before[7])
+        self.assertEqual(output[-9:], before[-9:])
+        self.assertEqual([engine_module.normalize(m) for m in output], [engine_module.normalize(m) for m in before])
+        self.assertNotIn("reasoning_content", output[9])
+        self.assertNotIn("reasoning", output[9])
+        self.assertIn("reasoning_content", self.database.originals[9])
+        self.assertNotIn("Synthetic reasoning", str(status))
+
+    def test_replay_relief_preserves_checkpoint_and_exact_recall_after_restart(self):
+        active, prior = self.structured_history(480, large=True, kind="decision")
+        head = engine_module.checkpoint_in(active)
+        for group in (active, self.database.active, self.database.originals):
+            for row in group:
+                if row.get("message_uid") == "assistant-3":
+                    row["reasoning_content"] = "Earlier reasoning. " * 6000
+        # The cold Hermes projection keeps the message UID but can omit the marker flag.
+        next(m for m in active if m.get("_compressed_summary")).pop("_compressed_summary")
+        with patch.object(self.llm, "complete_structured") as llm:
+            output = self.engine.compress(active, current_tokens=33000)
+            llm.assert_not_called()
+        self.assertEqual(engine_module.checkpoint_in(output), head)
+        self.assertEqual(self.engine.last_result["generation"], head["generation"])
+        self.assertEqual(self.engine.last_result["reasoning_messages"], 1)
+        self.adopt(output)
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        recalled = json.loads(restarted.handle_tool_call("emberfold_recall", {"message_ids": ["user-0"]}))
+        self.assertEqual(recalled["messages"][0]["content"], prior["text"])
+
+    def test_replay_relief_never_overrides_manual_compression_or_an_overestimated_request(self):
+        messages, tokenizer = self.reasoning_session()
+        with tokenizer:
+            self.engine.context_length = 40000
+            self.assertIs(self.engine.compress(messages, current_tokens=39000), messages)
+            self.assertEqual(self.llm.calls, 0)
+            self.engine.context_length = 16000
+            output = self.engine.compress(messages, current_tokens=16100, force=True)
+        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertGreater(self.llm.calls, 0)
+
+    def test_replay_relief_refuses_a_changed_head(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.context_length = 16000
+        count = self.engine._count_rendered
+        def changed(*args):
+            measured = count(*args)
+            self.database.active[0] = {"role": "assistant", "_compressed_summary": True, "content":
+                engine_module.WARNING + engine_module.MARKER + engine_module.canonical({
+                    "version": 1, "checkpoint": {"id": "changed"}, "adapter_policy_sha256": "x", "rebuild_from": None})}
+            return measured
+        with tokenizer, patch.object(self.engine, "_count_rendered", changed), self.assertRaisesRegex(
+                protocol.EmberfoldError, "CHECKPOINT_HEAD_CHANGED"):
+            self.engine.compress(messages, current_tokens=16100)
+        self.assertFalse(self.engine._last_compression_made_progress)
+
+    def test_replay_relief_reports_refused_automatic_summary_at_input_limit(self):
+        messages = self.initial()
+        run = self.engine._run
+        for code in ("SUMMARY_CAPACITY", "INVALID_SUMMARY"):
+            def refused(op, *args, **kwargs):
+                if op == "prepare":
+                    raise protocol.EmberfoldError(code)
+                return run(op, *args, **kwargs)
+            with self.subTest(code=code), patch.object(self.engine, "_run", refused):
+                self.assertIs(self.engine.compress(messages, current_tokens=32000), messages)
+                self.assertEqual(self.engine.last_error, code)
+                self.assertTrue(self.engine._last_compress_aborted)
+                self.assertFalse(self.engine._last_compression_made_progress)
+                self.assertEqual(self.engine.last_result["tokens"], 32000)
+                with self.assertRaisesRegex(protocol.EmberfoldError, code):
+                    self.engine.compress(messages, current_tokens=32000, force=True)
+                with self.assertRaisesRegex(protocol.EmberfoldError, code):
+                    self.engine.compress(messages, current_tokens=32000, bypass_cooldown=True)
+
     def test_automatic_compaction_counts_reasoning_the_provider_receives(self):
         messages, tokenizer = self.reasoning_session()
         self.engine.context_length = 18500
