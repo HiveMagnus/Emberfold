@@ -743,6 +743,16 @@ class EmberfoldEngine(ContextEngine):
             self._retry_above = min(current_tokens + room * 2 ** self._unchanged_passes // 4, max(limit, self.threshold_tokens))
             self._unchanged_passes = min(self._unchanged_passes + 1, 6)
 
+    def _pace(self, before, tokens, limits):
+        """After a pass that fell short of the target, go on only while passes free enough to get there."""
+        gap = tokens - limits["target_tokens"]
+        if before is None or before - tokens >= gap / 2:
+            return
+        # Another pass right away would cost the turn minutes for little space. Wait for the request to grow.
+        self._prepared_goal = {}
+        if tokens >= limits["trigger_tokens"] * 0.95:
+            self._retry_above = tokens + max(0, limits["max_input_tokens"] - limits["trigger_tokens"]) // 4
+
     def observe_request(self, session_id="", request=None, max_tokens=None, **kwargs):
         if self.config.get("context", {}).get("engine") != "emberfold":
             return
@@ -1448,6 +1458,8 @@ class EmberfoldEngine(ContextEngine):
                 self.compression_count += 1
                 self._last_compression_made_progress = True
                 self._retry_above = self._unchanged_passes = 0
+                if limits and not force and not intent and not reached:
+                    self._pace(before, counted["tokens"], limits)
                 outcome = "prepared"
                 return output
             except Exception as error:

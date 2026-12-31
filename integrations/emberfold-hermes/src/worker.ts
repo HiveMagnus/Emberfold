@@ -1,5 +1,5 @@
 import { additions, additionsContract, consolidate, consolidation, editInstructions, editsContract,
-  fits, makeRoom, compactLabels, retainsAddition, requiredSources, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
+  fits, makeRoom, settledSize, compactLabels, retainsAddition, requiredSources, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { prepareContext, rebuildCheckpoint, checkpointDigest, validateCheckpoint, validateSummary, canonical, sha256, tokenEstimate,
@@ -185,9 +185,10 @@ const LongTurnTarget = 0.82;
 const WholeExchangeSlack = 0.017;
 /** What one more source ID costs in the checkpoint, in bytes of ordinary text. */
 const SourceIdBytes = 80;
-/** A nearly full checkpoint may only have room for a single new fact after review. */
-function nearlyFull(request: PrepareRequest): boolean {
-  return !!request.checkpoint && tokenEstimate(request.checkpoint.summary) >= request.policy.summary_max_tokens * 0.95;
+/** A nearly full checkpoint may only have room for a single new fact after review, unless enough of it is settled and can give way. */
+function nearlyFull({ checkpoint, policy }: PrepareRequest): boolean {
+  return !!checkpoint && tokenEstimate(checkpoint.summary) >= policy.summary_max_tokens * 0.95 &&
+    settledSize(checkpoint.summary) < policy.summary_max_tokens * 0.25;
 }
 
 type WindowLimits = z.infer<typeof EnvelopeSchema>['window'];
@@ -588,6 +589,8 @@ async function main(): Promise<void> {
     ? PrepareRequestSchema.parse(request.payload) : null;
   const summaryBudget = preparation?.policy.summary_max_tokens ?? 4000;
   const seenSources = new Set(preparation?.checkpoint?.source_message_ids);
+  /** The user's own messages. A decision that cites one stays in the summary longer. */
+  const asked = new Set([...preparation?.history ?? [], ...preparation?.current ?? []].filter(message => message.role === 'user').map(message => message.id));
   // An opening exchange retained by an earlier checkpoint can be summarized after newer ones.
   const lastCovered = preparation?.history.map(message => seenSources.has(message.id)).lastIndexOf(true) ?? -1;
   const earlier = new Set(preparation?.history.slice(0, Math.max(0, lastCovered)).map(message => message.id).filter(id => !seenSources.has(id)));
@@ -716,9 +719,9 @@ async function main(): Promise<void> {
         if (fits(items, summaryBudget)) return finish(validateSummary({ items }, seenSources, batch.previous));
         const packed = packObservations(batch.previous, added, seenSources, summaryBudget);
         if (packed) return finish(packed);
-        let room = makeRoom(batch.previous, added, seenSources, summaryBudget);
+        let room = makeRoom(batch.previous, added, seenSources, summaryBudget, asked);
         if (items.length <= 64 && !retainsAddition(room, added))
-          room = compactLabels(batch.previous, added, seenSources, summaryBudget, room);
+          room = compactLabels(batch.previous, added, seenSources, summaryBudget, room, undefined, asked);
         // Reserve the single review for the last portion unless an earlier one
         // would fail or omit every new item.
         if (!triedConsolidation && items.length <= 64 && (!clock.more || !retainsAddition(room, added)) && clock.roomFor(2)) {
@@ -728,7 +731,7 @@ async function main(): Promise<void> {
               editsContract, input.output_tokens, 'consolidation');
             const changes = proposeEdits(edits, batch.previous);
             const review = await boundedCall(reviewInstructions, { changes }, reviewContract, input.output_tokens, 'review');
-            room = consolidate(review, changes, batch.previous, added, seenSources, summaryBudget, room);
+            room = consolidate(review, changes, batch.previous, added, seenSources, summaryBudget, room, asked);
           } catch (error) {
             const rejected = error instanceof SyntaxError || error instanceof z.ZodError || error instanceof Error && error.message.startsWith('INVALID_SUMMARY:');
             if (!rejected) throw error;
@@ -802,7 +805,7 @@ async function main(): Promise<void> {
       const covered = new Set(head.source_message_ids);
       const valid = omitted.filter(item => item.source_message_ids.every(id => covered.has(id)));
       for (const item of valid) omissions.set(item.kind, (omissions.get(item.kind) ?? 0) + 1);
-      const hints = valid.filter(item => item.kind === 'observation')
+      const hints = valid.filter(item => item.kind === 'observation' || item.kind === 'decision' || item.kind === 'canon')
         .slice(-80).map(({ text, source_message_ids }) => ({ text, source_message_ids }));
       if (hints.length) Object.assign(result, { omitted_observations: hints });
     }

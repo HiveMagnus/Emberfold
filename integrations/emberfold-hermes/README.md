@@ -19,7 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This guide covers Hermes plugin 0.5.0, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
+This guide covers Hermes plugin 0.5.1, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
 Node dependency question during installation. If dependencies were skipped, run
@@ -196,12 +196,15 @@ If the update still does not fit, the worker leaves out whole records, observati
 hypotheses first and the oldest first within a kind. Linked records leave together, so a
 settled item never looks open again. The checkpoint still covers their sources, and recall
 returns them exactly. The result lists the categories and counts omitted. Full summaries and rebuilds
-also keep linked groups together. Decisions, canon and explicit prohibitions stay
-in the summary. If no safe group can leave, SUMMARY_CAPACITY preserves the input
+also keep linked groups together. An observation never displaces a decision or canon.
+When a new rule, decision, correction or open task needs the space, settled decisions
+and canon from earlier passes leave, oldest first, and those that cite the user last.
+Decisions about unfinished work leave only after everything else. Explicit prohibitions
+stay in the summary. If no safe group can leave, SUMMARY_CAPACITY preserves the input
 and reports the limit. Exact protections remain separate from summary wording.
 
-When an observation cannot fit, the Hermes handoff can include a short
-`recall_hints` entry. It gives up to three keywords shared by the observation
+When an observation cannot fit, or a decision or canon leaves, the Hermes handoff can include a short
+`recall_hints` entry. It gives up to three keywords shared by the record
 and its cited sources, or a tool name or generic label when none match.
 These cues point to the original evidence. They do not preserve omitted prose
 or establish outcomes. Failed portions and uncovered sources supply no hints.
@@ -231,7 +234,8 @@ fresh citations, then continue to later groups. This never executes a tool.
 Only successful portions contribute source IDs and new links.
 If no group fits, the previous checkpoint remains in effect.
 
-When the checkpoint is nearly full, automatic passes can reconsider earlier
+When the checkpoint is nearly full and little of it is settled, the worker
+reads smaller portions, and automatic passes can reconsider earlier
 steps individually, largest first. If a single older transaction would free
 more space than the next batch of newer evidence, the worker can try it
 first. At most one such step precedes each new batch, and only when the
@@ -344,6 +348,10 @@ percentage. Both respect the hard input ceiling after output and safety
 reserves. Use integer percentages with
 `0 < target_percent < trigger_percent <= 100`.
 
+A pass that falls short of the target continues after the next tool result only if
+it freed at least half of what is still missing. Otherwise Emberfold waits for the
+request to reach the trigger, or to grow past its current size when it is already there.
+
 Fresh setup defaults to 60 and 50 when neither a plugin `trigger_ratio` nor an
 explicit `compression.threshold` is set. Hermes's built-in default threshold
 alone does not override these defaults. Existing ratio configurations retain
@@ -433,7 +441,7 @@ transcripts, or operational inventories belong in the public repository.
 
 ## Upgrade, rollback, and removal
 
-Version 0.5.0 can open checkpoints written by 0.4.0. A new handoff with
+Versions 0.5.0 and 0.5.1 can open each other's checkpoints and those written by 0.4.0. A new handoff with
 recall hints uses adapter format 2. **Do not install 0.4.0 over sessions with
 format 2 handoffs.** It cannot read them. It also rejects the new percentage
 settings. To leave Emberfold, switch to the previous Hermes engine using the
