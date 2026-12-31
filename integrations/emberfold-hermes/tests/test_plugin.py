@@ -100,8 +100,9 @@ class EngineTests(unittest.TestCase):
         self.home_patch = patch.object(engine_module, "home_path", return_value=Path("/synthetic-active-home"))
         self.home_patch.start()
         self.home = Path(self.directory.name)
+        # Existing profiles retain the legacy input-budget ratio.
         self.config = {"context": {"engine": "emberfold"}, "plugins": {"entries": {"emberfold-hermes": {"settings": {
-            "output_reserve_tokens": 1024, "summary_max_tokens": 12000}}}}}
+            "trigger_ratio": 0.75, "output_reserve_tokens": 1024, "summary_max_tokens": 12000}}}}}
         self.llm = Summarizer()
         self.engine = plugin.EmberfoldEngine(self.llm, self.config, self.home)
         self.database = Database()
@@ -120,6 +121,182 @@ class EngineTests(unittest.TestCase):
             messages.extend(extra)
         self.database.commit(messages)
         return copy.deepcopy(self.database.active)
+
+    def percentage_engine(self, **overrides):
+        config = copy.deepcopy(self.config)
+        settings = config["plugins"]["entries"]["emberfold-hermes"]["settings"]
+        settings.pop("trigger_ratio")
+        settings.update(overrides)
+        config["model"] = {"context_length": 393216}
+        config["auxiliary"] = {"emberfold_compression": {"context_length": 16000}}
+        engine = plugin.EmberfoldEngine(self.llm, config, self.home)
+        engine.bind_session_state(self.database, "session-1")
+        return engine
+
+    def test_release_switch_forgets_old_output_reserve_and_replay(self):
+        engine = self.percentage_engine()
+        engine.update_model("large", 393216)
+        engine.observe_provider_request(session_id="session-1", request={
+            "tools": [{"name": "example"}], "max_tokens": 130000,
+            "messages": [{"role": "assistant", "content": "", "reasoning_content": "old route"}]})
+        engine.update_model("small", 64000)
+        self.assertEqual(engine.get_status()["window"]["trigger_tokens"], 38400)
+        self.assertFalse(engine.should_compress(38399))
+        snapshot = engine._request_snapshot()
+        self.assertEqual(snapshot["tools"], [{"name": "example"}])
+        self.assertFalse(snapshot.get("reasoning"))
+        self.assertFalse(snapshot.get("max_tokens"))
+        engine.observe_request(session_id="session-1", request={"body": {"tools": []}}, max_tokens=30000)
+        self.assertEqual(engine.get_status()["window"]["max_input_tokens"], 32976)
+
+    def test_release_stale_host_count_still_reduces_oversized_replay(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.context_length = 16000
+        self.llm.fail = True
+        with tokenizer:
+            output = self.engine.compress(messages, current_tokens=13000)
+        self.assertEqual(self.llm.calls, 0)
+        self.assertEqual(self.engine.last_result["method"], "reduced_reasoning_replay")
+        self.assertGreater(self.engine.last_result["tokens_before"], 13952)
+        self.assertLessEqual(self.engine.last_result["tokens"], 13952)
+        self.assertEqual(output[-6:], messages[-6:])
+        self.assertEqual(len(messages), len(output))
+
+    def test_release_refuses_unmeasured_final_render_in_strict_mode(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.settings["require_measured_tokens"] = True
+        run = self.engine._run
+        def lose_final_count(operation, payload, **kwargs):
+            if operation == "count":
+                return {"tokens": 1234, "method": "estimate"}
+            return run(operation, payload, **kwargs)
+        with tokenizer, patch.object(self.engine, "_run", lose_final_count):
+            with self.assertRaisesRegex(protocol.EmberfoldError, "TOKENIZER_UNAVAILABLE"):
+                self.engine.compress(messages, force=True)
+        self.assertFalse(self.engine._last_compression_made_progress)
+        self.assertEqual(self.database.active, messages)
+
+    def test_release_automatic_pass_does_not_publish_a_larger_handoff(self):
+        messages = self.initial()
+        self.engine.settings["trigger_ratio"] = 0.1
+        self.engine.context_length = 16000
+        with patch.object(self.engine, "_count_rendered", return_value={"tokens": 13000, "method": "estimate"}):
+            output = self.engine.compress(messages, current_tokens=4000)
+        self.assertIs(output, messages)
+        self.assertFalse(self.engine.last_result["compacted"])
+        self.assertFalse(self.engine._last_compression_made_progress)
+        self.assertFalse(self.engine.should_compress(4000))
+        self.assertIsNone(engine_module.checkpoint_in(self.database.active))
+
+    def test_source_window_percentages_follow_model_switches_and_reserve_limits(self):
+        engine = self.percentage_engine()
+        for model, context, trigger, target in [
+                ("large", 393216, 235930, 196607), ("fallback", 128000, 76800, 63999),
+                ("fallback", 32769, 19662, 16384), ("tiny", 4096, 2048, 2047),
+                ("large", 400000, 240000, 199999)]:
+            with self.subTest(model=model, context=context):
+                engine.update_model(model, context)
+                status = engine.get_status()
+                self.assertEqual(status["window"], {"context_tokens": context, "max_input_tokens": context - 2048,
+                                 "trigger_tokens": trigger, "target_tokens": target})
+                self.assertEqual(engine.threshold_tokens, trigger)
+                self.assertFalse(engine.should_compress(trigger - 1))
+                self.assertTrue(engine.should_compress(trigger))
+        engine.observe_provider_request(session_id="session-1", request={"tools": [], "max_tokens": 220000})
+        self.assertTrue(engine.should_compress(178976))
+        self.assertEqual(engine.get_status()["window"]["target_tokens"], 178975)
+
+    def test_percentage_configuration_and_legacy_checkpoint_compatibility(self):
+        self.engine.update_model("old", 100000)
+        self.assertEqual(self.engine.threshold_tokens, int((100000 - 2048) * 0.75))
+        self.adopt(self.engine.compress(self.initial(), force=True))
+        engine = self.percentage_engine(trigger_ratio=0.75, trigger_percent=65, target_percent=45)
+        engine.update_model("new", 100000)
+        engine.on_session_start("session-1")
+        self.assertEqual(engine.get_status()["window"]["trigger_tokens"], 65000)
+        self.assertEqual(engine.get_status()["window"]["target_tokens"], 44999)
+        engine.settings["protect_last_n"] += 1
+        with self.assertRaisesRegex(protocol.EmberfoldError, "POLICY_CHANGED"):
+            engine.on_session_start("session-1")
+        for high, low in [(0, 0), (101, 40), (60, 60), (60, 61), (60, -1), (True, 1), (60, "50"), (60, 0.5)]:
+            with self.subTest(high=high, low=low), self.assertRaisesRegex(protocol.EmberfoldError, "SETTINGS_INVALID"):
+                self.percentage_engine(trigger_percent=high, target_percent=low)
+
+    def test_automatic_window_target_continues_only_from_the_committed_partial_head(self):
+        engine = self.percentage_engine()
+        engine.update_model("source", 100000)
+        messages = turns(count=32)
+        self.database.commit(messages)
+        engine.on_session_start("session-1")
+        def measure(agent, rows, before, after):
+            callback = agent._callback
+            def counted(method, params):
+                if method == "count" and params["scope"] == "request":
+                    return before if len(params["messages"]) >= len(rows) else after
+                return callback(method, params)
+            with patch.object(agent, "_callback", side_effect=counted):
+                return agent.compress(rows, current_tokens=before)
+        self.assertIs(measure(engine, messages, 59999, 55000), messages)
+        self.assertEqual(self.llm.calls, 0)
+        first = measure(engine, messages, 60000, 55000)
+        self.assertFalse(engine.last_result["target_reached"])
+        self.assertTrue(engine_module.checkpoint_in(first))
+        # An uncommitted candidate cannot lower the threshold.
+        engine.on_session_start("session-1")
+        self.assertFalse(engine.should_compress(55000))
+        self.database.commit(first)
+        # A compaction in a different session can replace the profile-wide receipt.
+        engine_module.private_json(engine_module.data_path(self.engine.home) / "last-compaction.json", {"outcome": "unchanged"})
+        restarted = engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.update_model("source", 100000)
+        restarted.on_session_start("session-1")
+        self.assertTrue(restarted.should_compress(50000))
+        self.assertFalse(restarted.should_compress(49999))
+        self.assertEqual(restarted.threshold_tokens, 50000)
+        restarted.update_model("wider", 200000)
+        self.assertFalse(restarted.should_compress(110000))
+        restarted.update_model("source", 100000)
+        second = measure(restarted, first, 55000, 49000)
+        self.assertTrue(restarted.last_result["target_reached"])
+        self.database.commit(second)
+        restarted.on_session_start("session-1")
+        self.assertFalse(restarted.should_compress(55000))
+        self.assertTrue(restarted.should_compress(60000))
+
+    def test_real_planner_uses_the_active_window_to_reach_the_lower_target(self):
+        engine = self.percentage_engine()
+        messages = turns(count=80)
+        self.database.commit(messages)
+        engine.on_session_start("session-1")
+        engine.update_model("wide", 128000)
+        self.assertIs(engine.compress(messages), messages)
+        self.assertEqual(self.llm.calls, 0)
+        engine.update_model("fallback", 60000)
+        self.llm.items_per_call = 2
+        result = engine.compress(messages)
+        self.assertGreaterEqual(engine.last_result["tokens_before"], 36000)
+        self.assertLess(engine.last_result["tokens"], 30000)
+        self.assertTrue(engine.last_result["target_reached"])
+        self.assertEqual(result[-4:], messages[-4:])
+        self.database.commit(result)
+        engine.on_session_start("session-1")
+        self.assertEqual(engine.threshold_tokens, 36000)
+        self.assertFalse(engine.should_compress(30000))
+
+    def test_source_window_trigger_ignores_the_auxiliary_model_and_cannot_override_protection(self):
+        engine = self.percentage_engine(trigger_percent=60, target_percent=50)
+        self.assertEqual(engine.get_status()["window"]["context_tokens"], 393216)
+        engine.update_model("small", 32000)
+        # All messages are part of a single, still-active request.
+        messages = [{"role": "user", "content": "Keep this text. " * 3900, "message_uid": "kept"}]
+        self.database.commit(messages)
+        engine.on_session_start("session-1")
+        self.assertIs(engine.compress(messages, current_tokens=21500), messages)
+        self.assertFalse(engine._last_compression_made_progress)
+        self.assertFalse(engine.should_compress(21500))
+        self.assertTrue(engine.should_compress(32000 - 2048))
+        self.assertIsNone(engine_module.checkpoint_in(self.database.active))
 
     def test_candidate_does_not_publish_before_host_commit(self):
         messages = self.initial()
@@ -268,6 +445,107 @@ class EngineTests(unittest.TestCase):
         module = types.ModuleType("agent.message_sanitization")
         module.reasoning_replay_route = lambda *route: types.SimpleNamespace(carriers=carriers, pad=pad)
         return patch.dict(sys.modules, {module.__name__: module})
+
+    def test_replay_relief_keeps_tool_timeout_and_whole_current_turn_without_a_summary(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.context_length = 17000
+        self.engine.protect_first_n = 3
+        self.engine.protect_last_n = 6
+        messages[5]["reasoning_details"] = [{"signature": "opaque"}]
+        messages[7]["codex_reasoning_items"] = ["opaque"]
+        messages.extend(self.long_turn(0, 4, request="Check the previous attempt."))
+        messages[-1].update(content='{"timed_out":true}', effect_disposition="unknown")
+        messages[-8]["reasoning_content"] = "Current tool reasoning."
+        self.database.commit(messages)
+        before = copy.deepcopy(messages)
+        self.llm.fail = True
+        with tokenizer:
+            output = self.engine.compress(messages, current_tokens=17000)
+        status = self.engine.last_result
+        self.assertEqual(status["method"], "reduced_reasoning_replay")
+        self.assertLess(status["tokens"], status["tokens_before"] * 0.95)
+        self.assertLessEqual(status["tokens"], 17000 - 2048)
+        self.assertFalse(self.engine.should_compress(status["tokens"]))
+        self.assertTrue(self.engine.should_compress(17000 - 2048))
+        self.assertTrue(self.engine._last_compression_made_progress)
+        self.assertEqual(self.llm.calls, 0)
+        self.assertEqual(before, messages)
+        self.assertEqual(output[:3], before[:3])
+        self.assertEqual(output[5], before[5])
+        self.assertEqual(output[7], before[7])
+        self.assertEqual(output[-9:], before[-9:])
+        self.assertEqual([engine_module.normalize(m) for m in output], [engine_module.normalize(m) for m in before])
+        self.assertNotIn("reasoning_content", output[9])
+        self.assertNotIn("reasoning", output[9])
+        self.assertIn("reasoning_content", self.database.originals[9])
+        self.assertNotIn("Synthetic reasoning", str(status))
+
+    def test_replay_relief_preserves_checkpoint_and_exact_recall_after_restart(self):
+        active, prior = self.structured_history(480, large=True, kind="decision")
+        head = engine_module.checkpoint_in(active)
+        for group in (active, self.database.active, self.database.originals):
+            for row in group:
+                if row.get("message_uid") == "assistant-3":
+                    row["reasoning_content"] = "Earlier reasoning. " * 6000
+        # The cold Hermes projection keeps the message UID but can omit the marker flag.
+        next(m for m in active if m.get("_compressed_summary")).pop("_compressed_summary")
+        with patch.object(self.llm, "complete_structured") as llm:
+            output = self.engine.compress(active, current_tokens=33000)
+            llm.assert_not_called()
+        self.assertEqual(engine_module.checkpoint_in(output), head)
+        self.assertEqual(self.engine.last_result["generation"], head["generation"])
+        self.assertEqual(self.engine.last_result["reasoning_messages"], 1)
+        self.adopt(output)
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        recalled = json.loads(restarted.handle_tool_call("emberfold_recall", {"message_ids": ["user-0"]}))
+        self.assertEqual(recalled["messages"][0]["content"], prior["text"])
+
+    def test_replay_relief_never_overrides_manual_compression_or_an_overestimated_request(self):
+        messages, tokenizer = self.reasoning_session()
+        with tokenizer:
+            self.engine.context_length = 40000
+            self.assertIs(self.engine.compress(messages, current_tokens=39000), messages)
+            self.assertEqual(self.llm.calls, 0)
+            self.engine.context_length = 16000
+            output = self.engine.compress(messages, current_tokens=16100, force=True)
+        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertGreater(self.llm.calls, 0)
+
+    def test_replay_relief_refuses_a_changed_head(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.context_length = 16000
+        count = self.engine._count_rendered
+        def changed(*args):
+            measured = count(*args)
+            self.database.active[0] = {"role": "assistant", "_compressed_summary": True, "content":
+                engine_module.WARNING + engine_module.MARKER + engine_module.canonical({
+                    "version": 1, "checkpoint": {"id": "changed"}, "adapter_policy_sha256": "x", "rebuild_from": None})}
+            return measured
+        with tokenizer, patch.object(self.engine, "_count_rendered", changed), self.assertRaisesRegex(
+                protocol.EmberfoldError, "CHECKPOINT_HEAD_CHANGED"):
+            self.engine.compress(messages, current_tokens=16100)
+        self.assertFalse(self.engine._last_compression_made_progress)
+
+    def test_replay_relief_reports_refused_automatic_summary_at_input_limit(self):
+        messages = self.initial()
+        run = self.engine._run
+        for code in ("SUMMARY_CAPACITY", "INVALID_SUMMARY"):
+            def refused(op, *args, **kwargs):
+                if op == "prepare":
+                    raise protocol.EmberfoldError(code)
+                return run(op, *args, **kwargs)
+            with self.subTest(code=code), patch.object(self.engine, "_run", refused):
+                self.assertIs(self.engine.compress(messages, current_tokens=32000), messages)
+                self.assertEqual(self.engine.last_error, code)
+                self.assertTrue(self.engine._last_compress_aborted)
+                self.assertFalse(self.engine._last_compression_made_progress)
+                self.assertEqual(self.engine.last_result["tokens"], 32000)
+                with self.assertRaisesRegex(protocol.EmberfoldError, code):
+                    self.engine.compress(messages, current_tokens=32000, force=True)
+                with self.assertRaisesRegex(protocol.EmberfoldError, code):
+                    self.engine.compress(messages, current_tokens=32000, bypass_cooldown=True)
 
     def test_automatic_compaction_counts_reasoning_the_provider_receives(self):
         messages, tokenizer = self.reasoning_session()
@@ -1121,7 +1399,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(captured[0]["task"], "emberfold_compression")
         self.assertNotIn("tools", captured[0])
 
-    def structured_history(self, budget=4000, large=False):
+    def structured_history(self, budget=4000, large=False, kind="open_item"):
         self.engine.config["plugins"]["entries"]["emberfold-hermes"]["settings"]["summary_max_tokens"] = budget
         self.engine.settings["summary_max_tokens"] = budget
         messages = self.initial()
@@ -1129,7 +1407,7 @@ class EngineTests(unittest.TestCase):
         messages[7]["content"] = "JOB-42 is still open. Partial pass."
         self.database.commit(messages)
         self.database.originals = copy.deepcopy(self.database.active)
-        original = {"id": "task", "text": messages[1]["content"], "kind": "open_item",
+        original = {"id": "task", "text": messages[1]["content"], "kind": kind,
                     "source_message_ids": ["user-0"], "historical_status": "historical_unverified",
                     "epistemic_status": "unresolved", "supersedes": [], "resolves": []}
         self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [original]})
@@ -1772,16 +2050,692 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(llm.call_count, 1)
         self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"], prior)
 
-    def structured_turn(self, steps=60):
+    def structured_turn(self, steps=60, **history):
         """A structured session with a long running turn that needs several summarizer calls."""
         self.engine.settings["summarizer_input_tokens"] = 12000
-        active, _ = self.structured_history()
+        active, _ = self.structured_history(**history)
         for n in range(steps):
             active.append({"role": "assistant", "content": f"Step {n}. " + "I compared the module with the request. " * 120, "message_uid": f"step-{n}",
                            "tool_calls": [{"id": f"call-{n}", "type": "function", "function": {"name": "read", "arguments": "{}"}}]})
             active.append({"role": "tool", "content": f"Result {n}. " + "ok " * 500, "message_uid": f"result-{n}", "tool_call_id": f"call-{n}"})
         self.database.commit(active)
         return active
+
+    def crowded_reply(self, calls, *, approve=True, extra=False):
+        def reply(**kw):
+            batch = json.loads(kw["input"][0]["text"])
+            if "changes" in batch:
+                calls.append("review")
+                return self.structured_reply({"verified_ids": ["task"] if approve else []})
+            if "previous" not in batch:
+                calls.append("edit")
+                return self.structured_reply({"edits": [{"id": "task", "text": "Track ticket JOB-42; status pending."}]})
+            if calls:
+                calls.append("later")
+                return self.structured_reply({"items": [self.addition(id="big", kind="canon", text="More detail. " * 100)]})
+            calls.append("first")
+            items = [self.addition(kind="decision", text="Keep JOB-42 pending.", supersedes=["task"])]
+            if extra:
+                items.append(self.addition(id="minor", text="Routine check. " * 75))
+            return self.structured_reply({"items": items})
+        return reply
+
+    def test_first_portion_can_shorten_a_full_linked_summary(self):
+        active = self.structured_turn(budget=480, large=True)
+        self.at_trigger(active)
+        calls = []
+        self.llm.complete_structured = self.crowded_reply(calls)
+        output = self.engine.compress(active)
+        head = engine_module.checkpoint_in(output)
+        self.assertEqual(calls, ["first", "edit", "review", "later"])
+        prior, decision = head["summary"]["items"]
+        self.assertEqual(prior["text"], "Track ticket JOB-42; status pending.")
+        self.assertEqual(decision["supersedes"], [prior["id"]])
+        self.assertEqual(prior["source_message_ids"], ["user-0"])
+        self.assertEqual(decision["source_message_ids"], ["user-3"])
+        self.assertIn("step-59", {m.get("message_uid") for m in output})
+        self.assertTrue(self.engine._last_compression_made_progress)
+        self.adopt(output)
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["user-0"]}))
+        self.assertIn("Repeated check.", recalled["messages"][0]["content"])
+
+    def test_early_review_veto_keeps_the_committed_checkpoint(self):
+        active = self.structured_turn(budget=480, large=True)
+        self.at_trigger(active)
+        before = copy.deepcopy(self.database.active)
+        calls = []
+        self.llm.complete_structured = self.crowded_reply(calls, approve=False)
+        self.assertEqual(self.engine.compress(active, current_tokens=self.engine.last_result["tokens"]), active)
+        self.assertEqual(calls, ["first", "edit", "review"])
+        self.assertEqual(self.engine.last_error, "SUMMARY_CAPACITY")
+        self.assertEqual(self.database.active, before)
+
+    def test_review_can_make_room_for_required_items_without_fitting_every_observation(self):
+        active, _ = self.structured_history(480, large=True)
+        calls = []
+        self.llm.complete_structured = self.crowded_reply(calls, extra=True)
+        output = self.engine.compress(active, force=True)
+        self.assertEqual(calls, ["first", "edit", "review"])
+        prior, decision = engine_module.checkpoint_in(output)["summary"]["items"]
+        self.assertEqual(prior["text"], "Track ticket JOB-42; status pending.")
+        self.assertEqual(decision["supersedes"], [prior["id"]])
+        self.assertIn("Omitted 1 observation", " ".join(self.engine.last_result["limitations"]))
+
+    def saturated_observation(self):
+        active, prior = self.structured_history(480, large=True, kind="decision")
+        def answer(**kw):
+            if "previous" not in json.loads(kw["input"][0]["text"]):
+                return self.structured_reply({"edits": []})
+            return self.structured_reply({"items": [self.addition(text="JOB-42. UnsupportedWord " * 20,
+                                                                 source_message_ids=["1", "2"])]})
+        self.llm.complete_structured = answer
+        return active, prior
+
+    def test_recall_hints_keep_35_distinct_observations_on_one_saturated_pass(self):
+        active, prior = self.structured_history(480, large=True, kind="decision")
+        labels = [f"sample-{n}.log" for n in range(35)]
+        for group in (active, self.database.active, self.database.originals):
+            for message in group:
+                if message.get("message_uid") == "user-3":
+                    message["content"] = " ".join(labels)
+        def reply(**kw):
+            if "previous" not in json.loads(kw["input"][0]["text"]):
+                return self.structured_reply({"edits": []})
+            items = [self.addition(id=str(n), text=f"Read {label}.") for n, label in enumerate(labels)]
+            return self.structured_reply({"items": items})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active, force=True)
+        envelope = engine_module.handoff_in(output)
+        self.assertEqual(envelope["checkpoint"]["summary"]["items"], [prior])
+        self.assertIn("Omitted 35 observation", " ".join(self.engine.last_result["limitations"]))
+        hints = envelope["recall_hints"]
+        self.assertEqual([h["terms"] for h in hints], labels)
+        self.assertEqual(len({h["detail_id"] for h in hints}), 35)
+        self.assertTrue(all(engine_module.hint_ids(envelope["checkpoint"], h) == ["user-3"] for h in hints))
+
+    def test_recall_hint_cannot_force_an_extra_pass_at_the_window_target(self):
+        active, _ = self.saturated_observation()
+        self.engine.settings.update(trigger_percent=60, target_percent=50)
+        run = self.engine._run
+        def measured(op, payload, **kw):
+            if op == "count":
+                with_hints = "recall_hints" in str(payload)
+                return {"tokens": 16000 if with_hints else 15999, "method": "provider"}
+            result = run(op, payload, **kw)
+            if op == "prepare":
+                result["tokens_before"] = 20000
+            return result
+        with patch.object(self.engine, "_run", measured):
+            output = self.engine.compress(active, force=True)
+        self.assertTrue(self.engine.last_result["target_reached"])
+        self.assertEqual(self.engine.last_result["tokens"], 15999)
+        self.assertEqual(engine_module.handoff_in(output)["version"], 1)
+
+    def test_recall_hint_survives_saturation_another_pass_and_restart(self):
+        active, prior = self.saturated_observation()
+        output = self.engine.compress(active, force=True)
+        envelope = engine_module.handoff_in(output)
+        self.assertEqual(envelope["checkpoint"]["summary"]["items"], [prior])
+        self.assertIn("Omitted 1 observation", " ".join(self.engine.last_result["limitations"]))
+        self.assertEqual(self.engine.last_result["recall_hints"], 1)
+        self.assertIn("emberfold_recall", envelope["recall_guide"])
+        hint, = envelope["recall_hints"]
+        self.assertEqual(hint["terms"], "JOB-42")
+        self.assertNotIn("UnsupportedWord", str((output, self.engine.last_result)))
+        active = self.adopt(output) + turns(200, 5)
+        self.database.commit(active)
+        self.adopt(self.engine.compress(active, force=True))
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        schema = restarted.get_tool_schemas()[0]["parameters"]["properties"]
+        self.assertTrue({"list_details", "detail_id"} <= set(schema))
+        lookup = lambda **args: json.loads(restarted.handle_tool_call("emberfold_recall", args))
+        listing = lookup(list_details=True)
+        self.assertEqual(listing["historical_status"], "historical_unverified")
+        self.assertIn(hint["detail_id"], [row["detail_id"] for row in listing["details"]])
+        self.assertNotIn("messages", listing)
+        recalled = lookup(detail_id=hint["detail_id"])
+        self.assertEqual(recalled["historical_status"], "historical_unverified")
+        alias = "@detail:" + hint["detail_id"]
+        self.assertEqual(lookup(message_ids=[alias]), recalled)
+        self.assertEqual(lookup(message_ids=[alias, "user-3"]), {"error": "RECALL_SCOPE_DENIED"})
+        self.assertEqual(lookup(message_ids=["@detail:ffffffffffff"]), {"error": "RECALL_SCOPE_DENIED"})
+        self.assertEqual(recalled["messages"], [m for m in self.database.originals
+                                                if m.get("message_uid") in ("user-3", "assistant-3")])
+        for args in ({"list_details": 1}, {"detail_id": "bad"}, {"detail_id": hint["detail_id"], "message_ids": []},
+                     {"list_details": True, "uncertain_effects": True}):
+            self.assertEqual(lookup(**args), {"error": "RECALL_INVALID"})
+        self.assertEqual(lookup(detail_id="ffffffffffff"), {"error": "RECALL_SCOPE_DENIED"})
+        self.database.originals[7]["content"] = "Altered original."
+        self.assertIn("error", lookup(list_details=True))
+        self.assertIn("error", lookup(detail_id=hint["detail_id"]))
+
+    def test_recall_hint_rejects_invalid_reference_or_injected_instructions(self):
+        active, _ = self.saturated_observation()
+        envelope = engine_module.handoff_in(self.engine.compress(active, force=True))
+        envelope["recall_hints"] = engine_module.hint_rows(envelope["recall_hints"])
+        key, terms, at = envelope["recall_hints"][0]
+        for row in ([key, terms, [0]], [key, terms, [True]], [key, terms, [9999]], [key, "altered", at],
+                    [key, terms, at, "extra"], None):
+            changed = copy.deepcopy(envelope)
+            if row:
+                changed["recall_hints"][0] = row
+            else:
+                changed["recall_guide"] = "new instructions"
+            record = engine_module.WARNING + engine_module.MARKER + engine_module.canonical(changed)
+            with self.assertRaisesRegex(engine_module.EmberfoldError, "CHECKPOINT_INVALID"):
+                engine_module.handoff_in([{"_compressed_summary": True, "content": record}])
+
+    def test_recall_hint_drops_optional_directory_before_exceeding_budget(self):
+        active, _ = self.saturated_observation()
+        run = self.engine._run
+        counts = []
+        def constrained(op, payload, **kw):
+            if op == "count":
+                counts.append("recall_hints" in str(payload))
+                if counts[-1]:
+                    return {"tokens": 999999, "method": "provider"}
+            return run(op, payload, **kw)
+        with patch.object(self.engine, "_run", constrained):
+            output = self.engine.compress(active, force=True)
+        self.assertEqual(counts, [True, False])
+        self.assertEqual(self.engine.last_result["recall_hints"], 0)
+        self.assertEqual(engine_module.handoff_in(output)["version"], 1)
+        self.assertIn("user-3", engine_module.checkpoint_in(output)["source_message_ids"])
+
+    def test_recall_hint_bounds_deduplicates_and_rebinds_only_covered_sources(self):
+        ids = [str(n) for n in range(100)]
+        history = [{"id": mid, "content": f"Ticket JOB-{mid}.", "reasoning": "Private"} for mid in ids]
+        items = [{"text": f"JOB-{mid} Private", "source_message_ids": [mid]} for mid in ids]
+        checkpoint = {"source_message_ids": ids, "namespace": "synthetic"}
+        hints = engine_module.recall_hints(None, checkpoint, [*items, items[-1]], history)
+        self.assertLessEqual(len(engine_module.canonical(engine_module.hint_rows(hints)).encode()), engine_module.HINT_BYTES)
+        self.assertGreater(len(hints), 48)
+        self.assertLessEqual(len(hints), engine_module.MAX_HINTS)
+        self.assertEqual(hints[-1]["terms"], "JOB-99")
+        self.assertEqual(len(set(h["detail_id"] for h in hints)), len(hints))
+        smaller = dict(checkpoint, source_message_ids=["99"])
+        kept = engine_module.recall_hints({"checkpoint": checkpoint, "recall_hints": hints}, smaller, [], history)
+        self.assertEqual(kept, [dict(hints[-1], at=[1])])
+        smaller["source_message_ids"].append("@detail:" + hints[-1]["detail_id"])
+        self.assertEqual(engine_module.recall_hints(None, smaller, items, history), [])
+
+    def test_recall_hint_lists_companions_beyond_recent_transactions_without_expanding_citations(self):
+        sources = {}
+        for n in range(70):
+            calls = [{"id": f"{n}-{i}", "function": {"name": "read_file"}} for i in range(2)]
+            sources[f"request-{n}"] = {"role": "assistant", "tool_calls": calls}
+            for call in reversed(calls):
+                sources[call["id"]] = {"role": "tool", "tool_call_id": call["id"]}
+        head = {"namespace": "synthetic", "source_message_ids": list(sources)}
+        history = [{"id": mid, **row} for mid, row in sources.items()]
+        items = [{"text": "Observed.", "source_message_ids": [f"{n}-0"]} for n in range(35)]
+        hints = engine_module.recall_hints(None, head, items, history)
+        index = engine_module.detail_index({"checkpoint": head, "recall_hints": hints}, sources)
+        self.assertEqual(index[hints[-1]["detail_id"]][1], ["34-0"])
+        groups = [ids for _, ids in index.values() if len(ids) > 1]
+        self.assertEqual(len(groups), 64)
+        self.assertIn(["request-34", "34-1", "34-0"], groups)
+        self.assertIn(["request-69", "69-1", "69-0"], groups)
+        self.assertFalse(any("request-0" in group or "request-36" in group for group in groups))
+
+    def test_recall_hint_legacy_directory_pairs_parallel_calls_and_limits_output(self):
+        messages = self.tool_heavy_opening()
+        messages[1]["reasoning_content"] = "Private reasoning"
+        messages[1]["tool_calls"].extend(messages.pop(3)["tool_calls"])
+        messages[5]["content"] = "private payload " * 4200
+        self.database.commit(messages)
+        output = self.engine.compress(messages, force=True)
+        self.assertEqual(engine_module.handoff_in(output)["version"], 1)
+        self.adopt(output)
+        lookup = lambda **args: json.loads(self.engine.handle_tool_call("emberfold_recall", args))
+        entries = lookup(list_details=True)["details"]
+        self.assertEqual(len(entries), 11)
+        self.assertEqual(entries[0]["terms"], "read_file")
+        result = lookup(detail_id=entries[0]["detail_id"])
+        self.assertEqual([m["message_uid"] for m in result["messages"]], ["open-call-0", "open-result-0", "open-result-1"])
+        self.assertNotIn("Private reasoning", str(result))
+        self.assertIn("reasoning_content", self.database.originals[1])
+        self.assertEqual(lookup(detail_id=entries[1]["detail_id"]),
+                         {"error": "RECALL_OUTPUT_LIMIT", "message_ids": ["open-call-2", "open-result-2"],
+                          "historical_status": "historical_unverified"})
+
+    def test_review_recovers_an_open_item_instead_of_omitting_all_new_evidence(self):
+        active, _ = self.structured_history(480, large=True, kind="decision")
+        calls = []
+        respond = self.crowded_reply(calls, extra=True)
+        def update(**kw):
+            result = respond(**kw)
+            if "items" in result.parsed:
+                result.parsed["items"][0].update(kind="open_item", epistemic_status="unresolved", supersedes=[])
+            return result
+        self.llm.complete_structured = update
+        output = self.engine.compress(active, force=True)
+        items = engine_module.checkpoint_in(output)["summary"]["items"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[-1]["epistemic_status"], "unresolved")
+        self.assertEqual(items[-1]["source_message_ids"], ["user-3"])
+        self.assertIn("Omitted 1 observation", " ".join(self.engine.last_result["limitations"]))
+
+    def crowded_exchange(self, kind="open_item"):
+        active, _ = self.structured_history(440, large=True, kind=kind)
+        steps = self.long_turn(0, 60)
+        active[3:3] = steps
+        index = next(i for i, m in enumerate(self.database.originals) if m.get("message_uid") == "assistant-3")
+        self.database.originals[index:index] = copy.deepcopy(steps)
+        self.database.commit(active)
+        self.at_trigger(active)
+        return active
+
+    def test_nearly_full_checkpoint_starts_with_complete_steps_of_a_large_finished_exchange(self):
+        active = self.crowded_exchange()
+        calls = []
+        respond = self.crowded_reply(calls)
+        def update(**kw):
+            batch = json.loads(kw["input"][0]["text"])
+            if not calls:
+                self.assertEqual(batch["continuing_requests"], [active[2]["content"]])
+                self.assertLess(len(batch["excerpts"]), 2 * 60)
+            reply = respond(**kw)
+            if calls[-1] == "later":
+                # Every step in this portion contributed to the blocked fact.
+                reply.parsed["items"][0]["source_message_ids"] = [row["message_id"] for row in batch["excerpts"]]
+            return reply
+        self.llm.complete_structured = update
+        output = self.engine.compress(active)
+        head = engine_module.checkpoint_in(output)
+        self.assertEqual(calls, ["first", "edit", "review", "later"])
+        kept = {m.get("message_uid") for m in output}
+        self.assertTrue({"user-3", "assistant-3", "step-result-59"} <= kept)
+        covered = set(head["source_message_ids"])
+        self.assertIn("step-result-0", covered)
+        for i in range(60):
+            pair = {f"step-call-{i}", f"step-result-{i}"}
+            self.assertTrue(pair <= kept or pair <= covered)
+        self.adopt(output)
+        result = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["step-result-0"]}))
+        self.assertEqual(result["messages"][0]["content"], active[4]["content"])
+
+    def test_blocked_tool_steps_stay_verbatim_while_later_steps_compact(self):
+        active = self.crowded_exchange()
+        parent = engine_module.checkpoint_in(active)
+        batches = []
+        def update(**kw):
+            batch = json.loads(kw["input"][0]["text"])
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            batches.append(batch["excerpts"])
+            if len(batches) == 1:
+                return self.structured_reply({"items": [self.addition(kind="canon", text="Do not publish. " * 100)]})
+            return self.structured_reply({"items": [self.addition(text="Noted.")]})
+        self.llm.complete_structured = update
+        output = self.engine.compress(active)
+        head = engine_module.checkpoint_in(output)
+        self.assertGreater(len(batches), 1)
+        self.assertEqual(head["parent_id"], parent["id"])
+        self.assertEqual(head["generation"], parent["generation"] + 1)
+        self.assertIn("verbatim", " ".join(self.engine.last_result["limitations"]))
+        covered = set(head["source_message_ids"])
+        self.assertLess(set(parent["source_message_ids"]), covered)
+        self.assertTrue(all(row in output for row in active[2:5]))
+        # The first step is blocked. Only the remaining steps are offered again.
+        self.assertEqual([row["text"] for row in batches[1]], [row["text"] for row in batches[0][2:]])
+        self.assertEqual(batches[1][0]["message_id"], "1")
+        self.assertIn("step-result-1", covered)
+        self.assertIn("assistant-3", {row.get("message_uid") for row in output})
+        self.assertNotIn("step-result-0", covered)
+        self.assertIn(active[3 + len(batches[0])]["message_uid"], covered)
+        self.assertEqual(active[-6:], output[-6:])
+        for row in active:
+            if not row.get("_compressed_summary"):
+                self.assertTrue(row in output or row["message_uid"] in covered)
+        self.adopt(output)
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        self.assertEqual(restarted.handle_tool_call("emberfold_recall", {"message_ids": ["step-result-0"]}),
+                         engine_module.canonical({"error": "RECALL_SCOPE_DENIED"}))
+        request, _, _, _, _, plan = restarted._prepare(output, False)
+        self.assertIn("step-result-0", plan["split"][0]["earlier"])
+        self.assertEqual(request["checkpoint"]["id"], head["id"])
+
+    def test_next_pass_moves_beyond_an_older_blocked_step_after_restart(self):
+        active = self.crowded_exchange(kind="decision")
+        calls = []
+        def update(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            calls.append(rows)
+            blocked = any(row["text"].startswith("Result 0.") for row in rows)
+            item = self.addition(kind="canon", text="Do not retry. " * 100) if blocked else self.addition(text="Checked.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = update
+        first = self.adopt(self.engine.compress(active))
+        prior = engine_module.checkpoint_in(first)
+        self.assertNotIn("step-result-0", prior["source_message_ids"])
+        self.engine = self.engine.clone_for_agent()
+        self.engine.bind_session_state(self.database, "session-1")
+        self.engine.on_session_start("session-1")
+        self.at_trigger(first)
+        calls.clear()
+        output = self.engine.compress(first)
+        head = engine_module.checkpoint_in(output)
+        self.assertTrue(calls)
+        self.assertFalse(any(row["text"].startswith("Result 0.") for rows in calls for row in rows))
+        self.assertEqual(head["parent_id"], prior["id"])
+        self.assertLess(set(prior["source_message_ids"]), set(head["source_message_ids"]))
+        self.assertTrue(all(row in output for row in active[2:5]))
+        self.assertIn("assistant-3", {row.get("message_uid") for row in output})
+        self.assertEqual(active[-6:], output[-6:])
+
+    def retry_large_step(self):
+        active = self.crowded_exchange(kind="decision")
+        # An expensive replay carrier can make a short step dominate the actual request.
+        for rows in (active, self.database.originals, self.database.active):
+            next(row for row in rows if row.get("message_uid") == "step-call-0")["reasoning_content"] = "Private replay. " * 2000
+        batches = []
+        def update(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            batches.append(rows)
+            item = self.addition(kind="canon", text="Keep this intact. " * 100) if block and len(batches) == 1 else self.addition(text="Read.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = update
+        block = True
+        with self.replay_route(frozenset()):
+            first = self.adopt(self.engine.compress(active))
+        self.assertNotIn("step-result-0", engine_module.checkpoint_in(first)["source_message_ids"])
+        block = False
+        batches.clear()
+        with self.replay_route(frozenset({"reasoning_content"})):
+            self.at_trigger(first)
+            output = self.engine.compress(first)
+        return first, batches, output
+
+    def test_large_deferred_step_precedes_a_smaller_fresh_batch(self):
+        first, batches, output = self.retry_large_step()
+        self.assertEqual(len(batches), 1)
+        self.assertTrue(all(row.get("older_than_previous") for row in batches[0]))
+        self.assertNotIn("Private replay", json.dumps(batches))
+        prior = set(engine_module.checkpoint_in(first)["source_message_ids"])
+        head = engine_module.checkpoint_in(output)
+        self.assertEqual(set(head["source_message_ids"]) - prior, {"step-call-0", "step-result-0"})
+        self.assertEqual(first[-6:], output[-6:])
+
+    def test_one_portion_budget_reserves_the_only_attempt_for_fresh_work(self):
+        self.engine.settings["max_passes"] = 1
+        self.engine.config["plugins"]["entries"]["emberfold-hermes"]["settings"]["max_passes"] = 1
+        first, batches, output = self.retry_large_step()
+        self.assertEqual(len(batches), 1)
+        self.assertFalse(any(row.get("older_than_previous") for row in batches[0]))
+        head = engine_module.checkpoint_in(output)
+        self.assertNotIn("step-result-0", head["source_message_ids"])
+        self.assertLess(set(engine_module.checkpoint_in(first)["source_message_ids"]), set(head["source_message_ids"]))
+
+    def test_do_not_archive_steps_whose_unresolved_work_would_disappear(self):
+        active = self.crowded_exchange(kind="decision")
+        batches = []
+        def update(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            batches.append(json.loads(kw["input"][0]["text"])["excerpts"])
+            if len(batches) == 1:
+                item = self.addition(kind="open_item", epistemic_status="unresolved",
+                                     text="JOB-42 still needs verification.", source_message_ids=["2"])
+            else:
+                item = self.addition(text="Checked.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = update
+        output = self.engine.compress(active)
+        head = engine_module.checkpoint_in(output)
+        self.assertIn(active[3], output)
+        self.assertIn(active[4], output)
+        self.assertNotIn("step-result-0", head["source_message_ids"])
+        self.assertIn(active[3 + len(batches[0])]["message_uid"], head["source_message_ids"])
+        self.assertNotIn("Omitted 1 open_item", " ".join(self.engine.last_result["limitations"]))
+
+    def test_omitted_correction_keeps_its_step_and_linked_evidence(self):
+        active = self.crowded_exchange(kind="decision")
+        calls = []
+        def reply(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            calls.append(json.loads(kw["input"][0]["text"])["excerpts"])
+            if len(calls) == 1:
+                return self.structured_reply({"items": [
+                    self.addition(id="old", source_message_ids=["2"]),
+                    self.addition(kind="correction", text="Use the corrected build for JOB-42.",
+                                  supersedes=["old"], source_message_ids=["4"])]})
+            return self.structured_reply({"items": [self.addition(text="Checked.")]})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active)
+        self.assertTrue(all(row in output for row in active[3:7]))
+        self.assertEqual([r["text"] for r in calls[1]], [r["text"] for r in calls[0][4:]])
+        head = engine_module.checkpoint_in(output)
+        self.assertIn("step-result-2", head["source_message_ids"])
+        self.assertNotIn("step-result-1", head["source_message_ids"])
+
+    def test_release_keep_unresolved_step_when_checkpoint_fills_mid_pass(self):
+        active = self.structured_turn(steps=40, budget=480, kind="decision")
+        self.at_trigger(active)
+        blocked = []
+        def reply(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            results = [r for r in rows if r["text"].startswith("Result ")]
+            if not blocked and results:
+                row = results[0]
+                blocked.append(row["text"].split(".")[0].split()[1])
+                item = self.addition(kind="open_item", epistemic_status="unresolved",
+                                     source_message_ids=[row["message_id"]], text="Pending confirmation. " * 70)
+            else:
+                item = self.addition(text="Checked.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active)
+        self.assertTrue(blocked)
+        pair = {"step-" + blocked[0], "result-" + blocked[0]}
+        self.assertTrue(pair <= {r.get("message_uid") for r in output})
+        self.assertTrue(pair.isdisjoint(engine_module.checkpoint_in(output)["source_message_ids"]))
+        self.assertNotIn("Omitted 1 open_item", str(self.engine.last_result))
+
+    def test_later_capacity_failure_preserves_intervening_parallel_step(self):
+        active = self.crowded_exchange(kind="decision")
+        # Let the planner select more than two portions.
+        self.engine.context_length = self.engine.last_result["tokens"] + 3000
+        first = 3 + 2 * 4
+        call = active[first]
+        call["tool_calls"].append({"id": "parallel", "type": "function", "function": {"name": "read", "arguments": "{}"}})
+        other = {"role": "tool", "message_uid": "parallel-row", "tool_call_id": "parallel", "content": "Blocked evidence."}
+        active.insert(first + 2, other)
+        originals = self.database.originals
+        index = next(i for i, row in enumerate(originals) if row.get("message_uid") == call["message_uid"])
+        originals[index] = copy.deepcopy(call)
+        originals.insert(index + 2, copy.deepcopy(other))
+        self.database.commit(active)
+        groups = []
+        def reply(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            excerpts = json.loads(kw["input"][0]["text"])["excerpts"]
+            blocked = any(row["text"] == other["content"] for row in excerpts)
+            groups.append(blocked)
+            item = self.addition(kind="decision", text="Never publish. " * 100,
+                                 source_message_ids=[row["message_id"] for row in excerpts if row["text"] == other["content"]]) if blocked else self.addition(text="Read.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active)
+        head = engine_module.checkpoint_in(output)
+        self.assertEqual(groups[:3], [False, True, False])
+        self.assertTrue(all(row in output for row in active[first:first+3]))
+        self.assertTrue({"step-call-0", "step-result-0"} <= set(head["source_message_ids"]))
+        self.assertTrue(any(f"step-result-{i}" in head["source_message_ids"] for i in range(5, 60)))
+        self.assertTrue({"parallel-row", "step-result-4", "step-call-4"}.isdisjoint(head["source_message_ids"]))
+        self.adopt(output)
+        # A manual revisit must mark the skipped result as older than the checkpoint.
+        seen = []
+        def revisit(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            seen.extend(row.get("older_than_previous") for row in rows if row["text"] == other["content"])
+            return self.structured_reply({"items": [self.addition(text="Read.")]})
+        self.llm.complete_structured = revisit
+        self.engine.compress(output, force=True)
+        self.assertEqual(seen, [True])
+
+    def worker_clock(self):
+        # Control only the Node planning clock. Keep the real callback and budget checks.
+        flag = Path(self.directory.name) / "elapsed"
+        clock = flag.with_suffix(".mjs")
+        clock.write_text("import { existsSync, readFileSync } from 'node:fs';\n"
+                         f"const path = {json.dumps(str(flag))};\n"
+                         "const now = performance.now.bind(performance);\n"
+                         "performance.now = () => now() + (existsSync(path) ? Number(readFileSync(path)) : 0);\n")
+        launch = protocol.subprocess.Popen
+        def with_clock(args, **kwargs):
+            if str(args[-1]).endswith("worker.js"):
+                args = [args[0], "--import", clock.as_uri(), *args[1:]]
+            return launch(args, **kwargs)
+        return flag, patch.object(protocol.subprocess, "Popen", side_effect=with_clock)
+
+    def test_estimate_excludes_an_initial_delay_after_three_more_summaries(self):
+        active = self.structured_turn(steps=120)
+        self.at_trigger(active)
+        self.engine.context_length = self.engine.last_result["tokens"] + 3000
+        flag, clock = self.worker_clock()
+        times = [50000, 80000, 110000, 145000, 190000]
+        count = 0
+        def update(**kw):
+            nonlocal count
+            flag.write_text(str(times[count]))
+            count += 1
+            return self.structured_reply({"items": [self.addition(id=f"record{count}", text="Read.")]})
+        self.llm.complete_structured = update
+        with clock:
+            result = self.engine.compress(active)
+        self.assertEqual(count, len(times))
+        self.assertEqual(len(engine_module.checkpoint_in(result)["summary"]["items"]), 1 + len(times))
+        self.assertEqual(result[-6:], active[-6:])
+
+    def test_slow_rewrite_consumes_time_without_inflating_the_next_step_estimate(self):
+        active = self.crowded_exchange()
+        flag, clock = self.worker_clock()
+        for elapsed, expected in [(120000, True), (225000, False)]:
+            flag.unlink(missing_ok=True)
+            calls = []
+            respond = self.crowded_reply(calls)
+            def reply(**kw):
+                if "edits" in kw["json_schema"]["properties"]:
+                    flag.write_text(str(elapsed))
+                return respond(**kw)
+            self.llm.complete_structured = reply
+            with self.subTest(elapsed=elapsed), clock:
+                result = self.engine.compress(active)
+                self.assertEqual("later" in calls, expected)
+                self.assertTrue(self.engine._last_compression_made_progress)
+                self.assertNotEqual(engine_module.checkpoint_in(active)["id"], engine_module.checkpoint_in(result)["id"])
+
+    def test_deferred_portions_do_not_count_as_freed_space(self):
+        active = self.crowded_exchange(kind="decision")
+        seen = []
+        def reply(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            older = all(row.get("older_than_previous") for row in rows)
+            seen.append(older)
+            # First pass keeps just the opening portion. On the next pass
+            # every fresh portion is blocked, so only older work can help.
+            blocked = (len(seen) == 1) if first else not older
+            if blocked:
+                return self.structured_reply({"items": [self.addition(kind="canon", text="Keep intact. " * 110,
+                    source_message_ids=[row["message_id"] for row in rows])]})
+            return self.structured_reply({"items": [self.addition(text="Read.")]})
+        first = True
+        self.llm.complete_structured = reply
+        output = self.adopt(self.engine.compress(active))
+        prior = engine_module.checkpoint_in(output)
+        self.assertNotIn("step-result-0", prior["source_message_ids"])
+        first = False
+        self.at_trigger(output)
+        seen.clear()
+        next_output = self.engine.compress(output, current_tokens=self.engine.last_result["tokens"])
+        head = engine_module.checkpoint_in(next_output)
+        self.assertTrue(seen)
+        self.assertFalse(seen[0])
+        self.assertTrue(seen[-1])
+        self.assertEqual(head["parent_id"], prior["id"])
+        self.assertLess(set(prior["source_message_ids"]), set(head["source_message_ids"]))
+        self.assertIn("step-result-0", head["source_message_ids"])
+        self.assertEqual(output[-6:], next_output[-6:])
+
+    def test_no_progress_when_all_finished_steps_are_blocked(self):
+        active = self.crowded_exchange()
+        before = copy.deepcopy(self.database.active)
+        batches = []
+        def blocked(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            batches.append(json.loads(kw["input"][0]["text"])["excerpts"])
+            return self.structured_reply({"items": [self.addition(kind="decision", text="Only exact records. " * 80)]})
+        self.llm.complete_structured = blocked
+        self.assertEqual(self.engine.compress(active, current_tokens=self.engine.last_result["tokens"]), active)
+        self.assertGreater(len(batches), 1)
+        self.assertEqual(self.engine.last_error, "SUMMARY_CAPACITY")
+        self.assertEqual(before, self.database.active)
+
+    def test_compact_labels_reserve_existing_ids_and_remap_dependent_links(self):
+        messages = self.initial()
+        names = ["r1", *[f"previous-requirement-{i}" for i in range(1, 10)]]
+        prior = [self.addition(id=name, kind="decision", text=f"Keep rule {i}. This rule applies.",
+                    source_message_ids=["user-0"], historical_status="historical_unverified",
+                    supersedes=[names[i - 1]] if i else []) for i, name in enumerate(names)]
+        self.engine.settings["summary_max_tokens"] = 64 + (len(engine_module.canonical({"items": prior})) + 2) // 3
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": prior})
+        active = self.adopt(self.engine.compress(messages, force=True)) + turns(100, 5)
+        self.database.commit(active)
+        def update(**kw):
+            fields = kw["json_schema"]["properties"]
+            if "edits" in fields:
+                return self.structured_reply({"edits": [{"id": names[0], "text": "Keep rule 0."}]})
+            if "verified_ids" in fields:
+                return self.structured_reply({"verified_ids": [names[0]]})
+            return self.structured_reply({"items": [self.addition(id="r2", kind="canon", supersedes=[names[-1]])]})
+        self.llm.complete_structured = update
+        items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+        self.assertEqual(len(items), len(names) + 1)
+        self.assertEqual(items[0], prior[0])
+        self.assertFalse(set(names[1:]) & {item["id"] for item in items})
+        self.assertEqual(items[-1]["id"], "r2")
+        for previous, item in zip(items, items[1:]):
+            self.assertEqual(item["supersedes"], [previous["id"]])
+        for original, item in zip(prior[1:], items[1:]):
+            self.assertEqual(item["text"], original["text"])
+            self.assertEqual(item["source_message_ids"], original["source_message_ids"])
+
+    def test_review_cannot_make_a_prohibition_eligible_for_future_omission(self):
+        prior = self.addition(id="rule", text="Do not send JOB-42." + " This rule applies." * 32,
+                              source_message_ids=["user-0"], historical_status="historical_unverified")
+        self.engine.settings["summary_max_tokens"] = 360
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [prior]})
+        active = self.adopt(self.engine.compress(self.initial(), force=True)) + turns(100, 5)
+        self.database.commit(active)
+        def update(**kw):
+            fields = kw["json_schema"]["properties"]
+            if "edits" in fields:
+                return self.structured_reply({"edits": [{"id": "rule", "text": "JOB-42 was not sent."}]})
+            if "verified_ids" in fields:
+                return self.structured_reply({"verified_ids": ["rule"]})
+            return self.structured_reply({"items": [self.addition(kind="decision", text="Keep the draft. " * 14)]})
+        self.llm.complete_structured = update
+        with self.assertRaisesRegex(protocol.EmberfoldError, "SUMMARY_CAPACITY"):
+            self.engine.compress(active, force=True)
+        self.assertEqual(engine_module.checkpoint_in(self.database.active)["summary"]["items"], [prior])
 
     def test_a_late_failure_keeps_the_portions_already_summarized(self):
         active = self.structured_turn()
@@ -2610,6 +3564,50 @@ class OnboardingTests(unittest.TestCase):
             setattr(ctx, name, lambda *args, **kwargs: None)
         return config, config_module, scope_module, root, ctx
 
+    def test_release_fresh_setup_distinguishes_hermes_defaults_from_explicit_threshold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, module, _, _, ctx = self.fixture(directory)
+            config["compression"]["threshold"] = 0.5
+            config["model"]["context_length"] = 400000
+            self.assertIsNone(onboarding.preflight(ctx)["window"])
+            raw = module.read_user_config_raw()
+            del raw["compression"]["threshold"]
+            module.read_user_config_raw = lambda: copy.deepcopy(raw)
+            self.assertEqual(onboarding.preflight(ctx)["window"]["trigger_tokens"], 240000)
+            parser = argparse.ArgumentParser()
+            onboarding.configure_parser(parser)
+            onboarding.setup(parser.parse_args(["setup", "--yes"]), ctx)
+            self.assertEqual(onboarding.preflight(ctx)["window"]["target_tokens"], 199999)
+            settings = config["plugins"]["entries"]["emberfold-hermes"]["settings"]
+            self.assertEqual(settings["trigger_ratio"], 0.5)
+            self.assertEqual(settings["trigger_percent"], 60)
+
+    def test_release_upgrading_preserves_legacy_profile_and_schedule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, module, _, _, ctx = self.fixture(directory)
+            config["context"] = {"engine": "emberfold"}
+            config["plugins"] = {"entries": {"emberfold-hermes": {"settings": {"profile": "creative"}}}}
+            parser = argparse.ArgumentParser()
+            onboarding.configure_parser(parser)
+            onboarding.setup(parser.parse_args(["setup", "--yes"]), ctx)
+            self.assertEqual(onboarding.preflight(ctx)["settings"]["profile"], "creative")
+            self.assertIsNone(onboarding.preflight(ctx)["window"])
+
+    def test_setup_reports_source_window_and_preserves_explicit_percentages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, _, _, _, ctx = self.fixture(directory)
+            config["model"]["context_length"] = 400000
+            config["auxiliary"] = {"compression": {"context_length": 32000}}
+            config["plugins"] = {"entries": {"emberfold-hermes": {"settings": {
+                "trigger_percent": 60, "target_percent": 50}}}}
+            check = onboarding.preflight(ctx)
+            self.assertEqual(check["window"]["trigger_tokens"], 240000)
+            self.assertEqual(check["window"]["target_tokens"], 199999)
+            self.assertEqual(check["route"]["context_length"], 32000)
+            args = types.SimpleNamespace(check=False, install_deps=False, json=True, profile="general", restart=False, yes=True)
+            onboarding.setup(args, ctx)
+            self.assertEqual(onboarding.preflight(ctx)["window"], check["window"])
+
     def test_setup_repeat_and_scoped_rollback_preserve_unrelated_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
             config, config_module, scope_module, root, ctx = self.fixture(directory)
@@ -2654,6 +3652,22 @@ class OnboardingTests(unittest.TestCase):
         onboarding.configure_parser(parser)
         for command in ("setup --check", "status --json", "doctor", "rollback --yes", "rebuild --session synthetic --apply --expected-head synthetic"):
             self.assertIsNotNone(parser.parse_args(command.split()))
+
+    def test_release_registration_and_preflight_accept_hermes_model_shorthand(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, _, _, _, ctx = self.fixture(directory)
+            engines = []
+            ctx.register_context_engine = engines.append
+            for value in ("", "synthetic-model", None, {"default": "synthetic-model", "context_length": 128000}):
+                config["model"] = value
+                with self.subTest(model=value), patch.object(engine_module, "read_config", return_value=config), \
+                        patch.object(engine_module, "home_path", return_value=Path(directory)):
+                    plugin.register(ctx)
+                    engine = engines[-1]
+                    self.assertEqual(engine.context_length, 128000 if isinstance(value, dict) else 16000)
+                    self.assertEqual(onboarding.preflight(ctx)["route"]["model"], "synthetic-model" if value else "auto")
+                    engine.update_model("selected", 64000)
+                    self.assertEqual(engine.context_length, 64000)
 
     def test_registration_uses_standard_context_and_host_owned_task(self):
         ctx = types.SimpleNamespace(llm=Summarizer())

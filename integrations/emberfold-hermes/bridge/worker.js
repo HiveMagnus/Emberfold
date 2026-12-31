@@ -1,4 +1,4 @@
-import { additions, additionsContract, consolidate, consolidation, editInstructions, editsContract, fits, makeRoom, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
+import { additions, additionsContract, consolidate, consolidation, editInstructions, editsContract, fits, makeRoom, compactLabels, retainsAddition, requiredSources, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { prepareContext, rebuildCheckpoint, checkpointDigest, validateCheckpoint, validateSummary, canonical, sha256, tokenEstimate, PrepareRequestSchema, ValidationRequestSchema, SummarySchema } from '@hivemagnus/emberfold';
@@ -34,6 +34,8 @@ async function callback(method, params) {
 const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['prepare', 'rebuild', 'validate', 'count', 'digest']),
     payload: z.unknown(), provider: z.string().default('hermes'), model: z.string().default('configured'),
     structured: z.boolean().default(false),
+    // Give the host a chance to reduce replay before the first summary call.
+    check_replay: z.boolean().default(false),
     focus: z.string().max(2000).default(''),
     /** Reasoning text Hermes replays, by message ID. It affects token counts only, never sources, summaries or digests. */
     reasoning: z.record(z.string(), z.string()).default({}),
@@ -47,8 +49,11 @@ const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['pre
         last_resort: z.array(z.array(z.string()).min(1)) }).strict()).default([]),
     /** Whether Hermes would refuse another pass in this turn if this one changes nothing. */
     final_pass: z.boolean().default(false),
+    window: z.object({ trigger: z.number().int().positive(), target: z.number().int().nonnegative(),
+        continuing: z.boolean() }).strict().refine(v => v.target < v.trigger).optional(),
     /** Steps the checkpoint covers while their request is still in the conversation. */
-    split: z.array(z.object({ request_id: z.string(), request: z.string(), message_ids: z.array(z.string()).min(1) }).strict()).default([]),
+    split: z.array(z.object({ request_id: z.string(), request: z.string(), message_ids: z.array(z.string()).min(1),
+        earlier: z.array(z.string()).default([]) }).strict()).default([]),
     timeout_ms: z.number().int().min(100).max(600000).default(240000) }).strict();
 const TokensSchema = z.number().int().nonnegative();
 const CountReplySchema = z.union([TokensSchema.nullable(), z.object({ estimate: TokensSchema }).strict()]);
@@ -182,6 +187,10 @@ const LongTurnTarget = 0.82;
 const WholeExchangeSlack = 0.017;
 /** What one more source ID costs in the checkpoint, in bytes of ordinary text. */
 const SourceIdBytes = 80;
+/** A nearly full checkpoint may only have room for a single new fact after review. */
+function nearlyFull(request) {
+    return !!request.checkpoint && tokenEstimate(request.checkpoint.summary) >= request.policy.summary_max_tokens * 0.95;
+}
 /** Offers the core exactly the chosen parts. The core would keep the last `recent_exchanges` of them, which the plan already decided. */
 function planned(request, parts) {
     const messages = [...request.history, ...request.current];
@@ -221,11 +230,11 @@ function wholeExchanges(request) {
  * Chooses what to summarize: older exchanges, then finished steps of the running turn, then recent exchanges. Returns the
  * request itself when the core's own choice applies, and null when too little can be freed to be worth a pass.
  */
-function compactionPlan(request, preflight, reasoning, replay, groups, finalPass, projection) {
+function compactionPlan(request, preflight, reasoning, replay, groups, finalPass, projection, earlier, limits) {
     const { input_tokens: measured, max_input_tokens: limit } = preflight.tokens;
-    const threshold = limit * request.policy.trigger_ratio;
+    const threshold = limits?.trigger ?? limit * request.policy.trigger_ratio;
     const summarizerInput = request.policy.summarizer_input_tokens;
-    if (request.force ? preflight.fits && measured <= summarizerInput : measured < threshold * (1 - TriggerTolerance))
+    if (request.force ? preflight.fits && measured <= summarizerInput : !limits && measured < threshold * (1 - TriggerTolerance))
         return request;
     // Restore headroom for routine compaction. A manual request that already
     // fits can make progress in one summary batch. A hard overflow must fit first.
@@ -233,7 +242,7 @@ function compactionPlan(request, preflight, reasoning, replay, groups, finalPass
     const oneBatch = request.force && preflight.fits;
     const longTurn = !oneBatch && request.current.some(message => message.role === 'tool');
     const summaryGrowth = Math.max(0, request.policy.summary_max_tokens - (request.checkpoint ? tokenEstimate(request.checkpoint.summary) : 0));
-    const target = oneBatch ? summarizerInput * 0.6 : longTurn ? measured - threshold * LongTurnTarget + summaryGrowth / 2 :
+    const target = oneBatch ? summarizerInput * 0.6 : limits ? measured - limits.target + headroom + summaryGrowth : longTurn ? measured - threshold * LongTurnTarget + summaryGrowth / 2 :
         Math.max(0, measured - (preflight.fits ? threshold : limit)) + headroom + request.policy.summary_max_tokens;
     const bytesPerToken = Buffer.byteLength(canonical([replay(preflight.messages), request.tools])) / measured;
     // Removing an exchange also removes its reasoning from the request. The summarizer
@@ -261,11 +270,29 @@ function compactionPlan(request, preflight, reasoning, replay, groups, finalPass
             missing -= size(step);
         }
     };
+    const startSmall = preflight.fits && nearlyFull(request);
+    if (startSmall && !request.force) {
+        // A previous pass can leave older steps in place when their evidence is
+        // too large. Do not spend every successive pass on the same blocked prefix.
+        const steps = older.flatMap(exchange => groupByFirst.get(exchange.message_ids[0])?.steps ?? []);
+        const fresh = steps.filter(step => step.every(id => !earlier.has(id)));
+        if (fresh.length < steps.length && size(steps.flat()) >= headroom / 2 * bytesPerToken) {
+            // A selection only frees space if it commits. Track older steps separately
+            // so they never share a summary batch with newer evidence.
+            const deferred = steps.filter(step => step.some(id => earlier.has(id))).sort((a, b) => size(b) - size(a));
+            const plan = planned(request, steps);
+            return { ...plan, parts: fresh, reserve: { steps: deferred, size, target: missing } };
+        }
+    }
     const takeExchange = (exchange, split) => {
         if (missing <= 0)
             return;
         const steps = groupByFirst.get(exchange.message_ids[0])?.steps ?? [];
         const whole = size(exchange.message_ids);
+        // Keep its request and final answer in the conversation while processing the
+        // large exchange in complete steps. A hard overflow still needs a full pass.
+        if (startSmall && steps.length > 1 && whole > summarizerInput * bytesPerToken)
+            return takeSteps(steps);
         // Steps let a very long exchange give up only what is needed.
         if (split && steps.length && whole > missing + threshold * WholeExchangeSlack * bytesPerToken && steps.reduce((sum, step) => sum + size(step), 0) >= missing)
             return takeSteps(steps);
@@ -289,7 +316,7 @@ function compactionPlan(request, preflight, reasoning, replay, groups, finalPass
     }
     if (!parts.length)
         return request;
-    if (preflight.fits && !request.force && size(parts.flat()) < headroom / 2 * bytesPerToken)
+    if (!limits && preflight.fits && !request.force && size(parts.flat()) < headroom / 2 * bytesPerToken)
         return null;
     return planned(request, parts);
 }
@@ -317,10 +344,15 @@ function portions(request, parts) {
             (calls ?? []).reduce((total, call) => total + 80 + Math.min(320, call.function.arguments.length), 0);
     }, 0) / 3;
     const result = [];
+    // A small opening establishes a checkpoint. Keep later portions bounded too,
+    // so a single blocked step cannot strand a whole window of independent work.
+    const crowded = nearlyFull(request);
+    const openingRoom = crowded ? 1000 : room;
+    const laterRoom = crowded ? Math.min(room, 3000) : room;
     let used = Infinity;
     for (const part of parts) {
         const size = cost(part);
-        if (used + size > room) {
+        if (used + size > (result.length === 1 ? openingRoom : laterRoom)) {
             result.push([]);
             used = 0;
         }
@@ -382,55 +414,110 @@ function summaryPrompt(prompt, earlier, requests, incremental, rejection) {
             ...(incremental ? { repair_instruction: 'Regenerate only the additions from the same excerpts. Do not repeat prior items or include historical_status.' } : {})
         } : {}) });
 }
+class StepCapacity extends Error {
+    sources;
+    constructor(sources) {
+        super('SUMMARY_CAPACITY: required evidence does not fit');
+        this.sources = sources;
+    }
+}
 /**
  * Summarizes a plan one portion at a time. Each portion yields a complete checkpoint, so when a later one fails or the
  * time runs short, the pass keeps what it has and the remaining messages stay in the conversation.
  */
-async function prepareInPortions(payload, plan, first, adapters, replay, clock) {
-    const [opening, ...later] = portions(plan.request, plan.parts);
-    if (!opening || !later.length)
-        return prepareContext(first, adapters);
+async function prepareInPortions(payload, plan, first, adapters, replay, clock, requests) {
+    const batches = [];
     const { policy } = plan.request;
-    let window = planned(payload, opening);
-    const run = (next, force) => {
-        replay.choose(next.request, next.chosen);
-        return prepareContext({ ...next.request, policy, force }, adapters);
-    };
-    clock.more = true;
-    let done = await run(window, first.force);
-    if (!done.candidate_checkpoint)
-        return done;
-    clock.optional = true;
+    const reserve = plan.reserve;
+    let cursor = 0;
+    for (const parts of portions(plan.request, plan.parts)) {
+        // One large deferred transaction can free more than a whole new batch.
+        // Offer at most one before each batch so fresh evidence still advances.
+        const step = reserve?.steps[cursor];
+        if (reserve && step && batches.length + 1 < policy.max_passes && reserve.size(step) > reserve.size(parts.flat())) {
+            batches.push({ parts: [step], retry: false });
+            cursor++;
+        }
+        batches.push({ parts, retry: false });
+    }
+    for (const step of reserve?.steps.slice(cursor) ?? [])
+        batches.push({ parts: [step], retry: false });
+    if (batches.length < 2 && !plan.reserve && !plan.parts.some(part => part.every(id => requests.has(id))))
+        return prepareContext(first, adapters);
+    let window = payload;
+    let done;
+    let deferred = 0;
+    let freed = 0;
     try {
-        for (const [index, portion] of later.entries()) {
-            if (!clock.roomFor(1))
+        for (const [index, { parts: portion, retry }] of batches.entries()) {
+            if (plan.reserve && (freed >= plan.reserve.target || index >= policy.max_passes))
                 break;
-            clock.more = index < later.length - 1;
-            const next = planned({ ...window.request, checkpoint: done.candidate_checkpoint }, portion);
-            const result = await run(next, true);
-            if (!result.candidate_checkpoint)
+            if (index && !clock.roomFor(1))
                 break;
-            window = next;
-            done = result;
+            clock.more = index < batches.length - 1;
+            clock.optional = !!done;
+            // A later portion can run out of space even when the pass started
+            // with room. Protect every separable step, regardless of initial fill.
+            clock.canDefer = portion.some(part => part.every(id => requests.has(id)));
+            const next = planned(window, portion);
+            replay.choose(next.request, next.chosen);
+            const mark = adapters.omitted.length;
+            try {
+                const result = await prepareContext({ ...next.request, policy, force: !!done || first.force }, adapters);
+                if (!result.candidate_checkpoint) {
+                    adapters.omitted.length = mark;
+                    if (!done)
+                        return result;
+                    break;
+                }
+                window = { ...next.request, checkpoint: result.candidate_checkpoint };
+                done = result;
+                if (plan.reserve)
+                    freed += plan.reserve.size(portion.flat());
+            }
+            catch (error) {
+                adapters.omitted.length = mark;
+                if (clock.canDefer && error instanceof StepCapacity) {
+                    // Only retry independent whole steps, once, with fresh citations. Never
+                    // commit a partial transaction or reuse the rejected model response.
+                    const rest = retry ? [] : portion.filter(step => !step.some(id => error.sources.has(id)));
+                    if (rest.length && rest.length < portion.length && clock.roomFor(1)) {
+                        batches.splice(index + 1, 0, { parts: rest, retry: true });
+                        deferred += portion.length - rest.length;
+                    }
+                    else {
+                        deferred += portion.length;
+                    }
+                    continue;
+                }
+                if (!done || error instanceof Error && error.message.startsWith('SUMMARIZER_ROUTE_CHANGED'))
+                    throw error;
+                break;
+            }
         }
     }
-    catch (error) {
-        // A stop by the user ends the worker itself. Any other failure costs only its own portion.
-        if (error instanceof Error && error.message.startsWith('SUMMARIZER_ROUTE_CHANGED'))
-            throw error;
-    }
     finally {
-        clock.optional = clock.more = false;
+        clock.optional = clock.more = clock.canDefer = false;
     }
+    if (!done)
+        throw new Error('SUMMARY_CAPACITY: no safe group can be omitted');
+    if (deferred)
+        done.limitations.push(`Kept ${deferred} complete steps verbatim because the summary had no space for their required evidence.`);
     return done;
 }
-async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests, projection, clock) {
+async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests, projection, clock, earlier, limits, checkReplay) {
     if (payload.dry_run)
         return prepareContext(payload, adapters);
     const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
     const { input_tokens: measured, max_input_tokens: maxInput } = preflight.tokens;
+    if (checkReplay && !preflight.fits)
+        return { ...preflight, replay_overflow: true };
     const threshold = maxInput * payload.policy.trigger_ratio;
-    const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection);
+    // The core's ratio belongs to the saved policy. Apply source-window scheduling
+    // here without changing that policy or turning automatic planning into a manual pass.
+    if (limits && !payload.force && preflight.fits && measured < (limits.continuing ? limits.target + 1 : limits.trigger))
+        return { ...preflight, tokens_before: measured, limitations: [] };
+    const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection, earlier, limits);
     if (!plan)
         return { ...preflight, tokens_before: measured, limitations: ['Too little finished work can be summarized yet; messages were left unchanged.'] };
     const chosen = 'chosen' in plan;
@@ -444,20 +531,21 @@ async function prepare(payload, adapters, receivedSummary, reasoning, replay, gr
                         requests.set(id, group.request);
     }
     // The policy, and so its digest in existing checkpoints, stays as configured.
-    const request = !payload.force && measured < threshold && measured >= threshold * (1 - TriggerTolerance)
+    const request = !payload.force && (limits || measured < threshold && measured >= threshold * (1 - TriggerTolerance))
         ? { ...window, force: true } : window;
     try {
         try {
             // A request over the window must fit after this pass, so it is prepared as a whole.
-            const result = chosen && preflight.fits ? await prepareInPortions(payload, plan, request, adapters, replay, clock) : await prepareContext(request, adapters);
+            const result = chosen && preflight.fits ? await prepareInPortions(payload, plan, request, adapters, replay, clock, requests) : await prepareContext(request, adapters);
             return { ...sealed(result, payload), tokens_before: measured };
         }
         catch (error) {
             if (request === payload || !(error instanceof Error) || !error.message.startsWith('CONTEXT_BUDGET_EXCEEDED:'))
                 throw error;
+            adapters.omitted.length = 0;
             requests.clear();
             replay.choose(payload, new Set(wholeExchanges(payload).older.flatMap(exchange => exchange.message_ids)));
-            return { ...await prepareContext(payload, adapters), tokens_before: measured };
+            return { ...await prepareContext(limits ? { ...payload, force: true } : payload, adapters), tokens_before: measured };
         }
     }
     catch (error) {
@@ -492,22 +580,23 @@ async function main() {
     const signal = AbortSignal.timeout(request.timeout_ms);
     let served = null;
     let receivedSummary = false;
-    const omissions = new Map();
-    const fit = (previous, added) => {
-        const room = makeRoom(previous, added, seenSources, summaryBudget);
+    const omitted = [];
+    let triedConsolidation = false;
+    const fit = (room) => {
         if (!room)
             throw new Error('SUMMARY_CAPACITY: no safe group can be omitted');
-        for (const item of room.omitted)
-            omissions.set(item.kind, (omissions.get(item.kind) ?? 0) + 1);
+        omitted.push(...room.omitted);
         return room.summary;
     };
     let repairedSummaryItems = 0;
     let unlinkedSummaryItems = 0;
     let rejection = null;
     const began = performance.now();
-    let slowest = 0;
-    const clock = { optional: false, more: false,
-        roomFor: calls => performance.now() - began + calls * slowest * 1.25 < request.timeout_ms * 0.85 };
+    // A single queue delay should expire after three subsequent summaries.
+    // Use the slowest recent call, leaving the same deadline margin for publication.
+    const recentDurations = [];
+    const clock = { optional: false, more: false, canDefer: false,
+        roomFor: calls => performance.now() - began + calls * Math.max(0, ...recentDurations) * 1.25 < request.timeout_ms * 0.85 };
     const preparation = request.operation === 'prepare' || request.operation === 'rebuild'
         ? PrepareRequestSchema.parse(request.payload) : null;
     const summaryBudget = preparation?.policy.summary_max_tokens ?? 4000;
@@ -515,8 +604,11 @@ async function main() {
     // An opening exchange retained by an earlier checkpoint can be summarized after newer ones.
     const lastCovered = preparation?.history.map(message => seenSources.has(message.id)).lastIndexOf(true) ?? -1;
     const earlier = new Set(preparation?.history.slice(0, Math.max(0, lastCovered)).map(message => message.id).filter(id => !seenSources.has(id)));
-    for (const { request_id } of request.split)
-        earlier.add(request_id);
+    for (const part of request.split) {
+        earlier.add(part.request_id);
+        for (const id of part.earlier)
+            earlier.add(id);
+    }
     const rebuilding = request.operation === 'rebuild';
     // A rebuild reads everything in order, so nothing in it predates its own earlier items.
     if (rebuilding)
@@ -572,7 +664,13 @@ async function main() {
         signal.throwIfAborted();
         const started = performance.now();
         const result = SummaryReplySchema.parse(await callback('summarize', { messages, max_tokens: maxTokens, schema, mode, optional: clock.optional || mode !== 'full' && mode !== 'incremental' }));
-        slowest = Math.max(slowest, performance.now() - started);
+        // A rewrite of the whole checkpoint can take much longer than one more
+        // portion. Its elapsed time already counts against the shared deadline.
+        if (mode === 'incremental' || mode === 'full') {
+            recentDurations.push(performance.now() - started);
+            if (recentDurations.length > 3)
+                recentDurations.shift();
+        }
         if ('stopped' in result)
             throw new Error('INVALID_SUMMARY: the summarizer did not finish in time');
         receivedSummary = true;
@@ -603,7 +701,7 @@ async function main() {
         // The core owns the single retry. Never pass rejected text back as a full replacement.
         return '';
     };
-    const adapters = { signal, countTokens: (messages, tools) => {
+    const adapters = { omitted, signal, countTokens: (messages, tools) => {
             const key = sha256(canonical([messages, tools]));
             const cached = requestCounts.get(key);
             if (cached)
@@ -641,14 +739,18 @@ async function main() {
                     const packed = packObservations(batch.previous, added, seenSources, summaryBudget);
                     if (packed)
                         return finish(packed);
-                    // Prefer shorter wording over fewer records. Allow one bounded rewrite of prior prose, with no access to change
-                    // new items or assign links. Its two calls run at most once per pass, because the user waits for them.
-                    if (items.length <= 64 && !clock.more && clock.roomFor(2)) {
+                    let room = makeRoom(batch.previous, added, seenSources, summaryBudget);
+                    if (items.length <= 64 && !retainsAddition(room, added))
+                        room = compactLabels(batch.previous, added, seenSources, summaryBudget, room);
+                    // Reserve the single review for the last portion unless an earlier one
+                    // would fail or omit every new item.
+                    if (!triedConsolidation && items.length <= 64 && (!clock.more || !retainsAddition(room, added)) && clock.roomFor(2)) {
+                        triedConsolidation = true;
                         try {
                             const edits = await boundedCall(editInstructions, consolidation(batch.previous, added, summaryBudget), editsContract, input.output_tokens, 'consolidation');
                             const changes = proposeEdits(edits, batch.previous);
                             const review = await boundedCall(reviewInstructions, { changes }, reviewContract, input.output_tokens, 'review');
-                            return finish(consolidate(review, changes, batch.previous, added, seenSources, summaryBudget));
+                            room = consolidate(review, changes, batch.previous, added, seenSources, summaryBudget, room);
                         }
                         catch (error) {
                             const rejected = error instanceof SyntaxError || error instanceof z.ZodError || error instanceof Error && error.message.startsWith('INVALID_SUMMARY:');
@@ -656,8 +758,15 @@ async function main() {
                                 throw error;
                         }
                     }
-                    // A full summary must not end compaction for the rest of the conversation.
-                    return finish(fit(batch.previous, added));
+                    // An omitted correction or open obligation must stay visible with its
+                    // evidence even if another item from the same batch fit.
+                    const lostWork = room?.omitted.some(item => (item.kind === 'open_item' || item.kind === 'correction' || item.epistemic_status === 'unresolved') &&
+                        added.some(update => update.id === item.id));
+                    // Only the small batches planned for a crowded head should continue
+                    // past a hard failure. Ordinary portions keep the last successful head.
+                    if (clock.canDefer && (lostWork || !room && preparation && nearlyFull(preparation)))
+                        throw new StepCapacity(requiredSources(added));
+                    return finish(fit(room));
                 }
                 const result = { text: await generate(messages, summaryContract(), input.output_tokens, 'full') };
                 try {
@@ -682,7 +791,7 @@ async function main() {
                     }
                     if (tokenEstimate(valid) <= summaryBudget)
                         return finish(valid);
-                    return finish(fit({ items: [] }, valid.items));
+                    return finish(fit(makeRoom({ items: [] }, valid.items, seenSources, summaryBudget)));
                 }
                 catch (error) {
                     if (error instanceof Error && error.message.startsWith('SUMMARY_CAPACITY:'))
@@ -694,7 +803,7 @@ async function main() {
     let result;
     switch (request.operation) {
         case 'prepare':
-            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock);
+            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier, request.window, request.check_replay);
             break;
         case 'rebuild':
             result = await rebuild(PrepareRequestSchema.parse(request.payload), adapters, replay, request.split, requests);
@@ -721,6 +830,20 @@ async function main() {
             const label = 'Token count is an estimate, not a provider measurement.';
             if (!result.limitations.includes(label))
                 result.limitations.push(label);
+        }
+        const head = result.candidate_checkpoint;
+        const omissions = new Map();
+        if (head && omitted.length) {
+            // Only the final validated checkpoint may supply recall targets. The host
+            // extracts bounded keywords and never writes this prose to diagnostics.
+            const covered = new Set(head.source_message_ids);
+            const valid = omitted.filter(item => item.source_message_ids.every(id => covered.has(id)));
+            for (const item of valid)
+                omissions.set(item.kind, (omissions.get(item.kind) ?? 0) + 1);
+            const hints = valid.filter(item => item.kind === 'observation')
+                .slice(-80).map(({ text, source_message_ids }) => ({ text, source_message_ids }));
+            if (hints.length)
+                Object.assign(result, { omitted_observations: hints });
         }
         if (omissions.size)
             result.limitations.push('Fitted valid summary items to the checkpoint budget while keeping their source references and relationships intact. Recall still returns the sources of the items left out. Omitted ' + [...omissions].map(([kind, n]) => n + ' ' + kind).join(', ') + '.');

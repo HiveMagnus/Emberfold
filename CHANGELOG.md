@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased
+## Hermes Plugin 0.5.0
+
+- New setups without an explicit threshold start automatic compaction at 60%
+  of the active source window and aim below 50%. Both percentages follow
+  model switches. Existing ratio schedules and continuity profiles survive upgrades.
+- When an automatic request exceeds the safe input budget, Emberfold can
+  omit earlier assistant reasoning from replay while preserving originals,
+  tool evidence, protected messages and the checkpoint. The measured request
+  can trigger recovery even when Hermes has an older estimate.
+- Process large exchanges in smaller portions. Keep complete tool steps in
+  the conversation when their corrections or unresolved work cannot fit,
+  and preserve their order relative to newer evidence across restarts.
+  A slow call ages out of the time estimate after three more summary calls.
+- Make room for evidence with reviewed shortening, shorter local item IDs
+  and whole-group omissions. Avoid publishing an automatic handoff that
+  would grow the request. Strict token counting covers the final rendering.
+- Find omitted observations with bounded keyword hints. Use
+  `emberfold_recall` with `list_details` or a `detail_id` to recover exact
+  sources and related tool transactions. Historical evidence remains unverified.
+- The core remains at 0.11.3. Existing Hermes handoffs are readable.
+  Handoffs with hints use adapter format 2 and require a compatible reader.
+  See the [upgrade and rollback guide](integrations/emberfold-hermes/README.md#upgrade-rollback-and-removal)
+  before changing versions.
 
 ## Hermes Plugin 0.4.0
 

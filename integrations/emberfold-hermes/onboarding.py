@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .engine import (EmberfoldEngine, PLUGIN, TASK, auxiliary_route, canonical, checkpoint_in,
                      data_path, digest, home_path, load_protections, measured_tokens, normalize, private_json,
-                     process_start, read_config, read_time, settings_from)
+                     process_start, read_config, read_time, settings_from, source_model, window_limits)
 from .protocol import EmberfoldError, ROOT, node_path
 
 
@@ -27,7 +27,7 @@ def configure_parser(parser):
         if name == "setup":
             command.add_argument("--check", action="store_true", help="Read-only: no model call, installation, or configuration write")
             command.add_argument("--install-deps", action="store_true", help="Consent to npm ci in this plugin only")
-            command.add_argument("--profile", choices=("general", "creative", "reflective"), default="general")
+            command.add_argument("--profile", choices=("general", "creative", "reflective"), help="Continuity profile (defaults to the current policy or general)")
         if name in {"inspect", "recall", "protect", "rebuild"}:
             command.add_argument("--session", required=True)
         if name == "recall":
@@ -54,6 +54,18 @@ def _confirm(prompt, approved=False):
     return input().strip().lower() in {"y", "yes"}
 
 
+def _setup_settings(config):
+    settings = settings_from(config)
+    # load_config fills in compression.threshold even on a new installation.
+    # Only a fresh setup without an explicit schedule gets percentage defaults.
+    if (config.get("context", {}).get("engine") != "emberfold" and "trigger_percent" not in settings
+            and "trigger_ratio" not in config.get("plugins", {}).get("entries", {}).get(PLUGIN, {}).get("settings", {})):
+        from hermes_cli.config import read_user_config_raw
+        if "threshold" not in read_user_config_raw().get("compression", {}):
+            settings.update(trigger_percent=60, target_percent=50)
+    return settings
+
+
 def preflight(ctx):
     from agent.context_engine import ContextEngine
     config = read_config()
@@ -69,10 +81,11 @@ def preflight(ctx):
         binary = None
         errors.append(str(error))
     route = auxiliary_route(config)
-    if route["api_mode"] == "codex_app_server" or config.get("model", {}).get("api_mode") == "codex_app_server":
+    if route["api_mode"] == "codex_app_server" or source_model(config).get("api_mode") == "codex_app_server":
         errors.append("RUNTIME_UNSUPPORTED: external app-server owns its backing context")
-    settings = settings_from(config)
-    return {"version": 1, "installed": True, "configured": config.get("context", {}).get("engine") == "emberfold",
+    settings = _setup_settings(config)
+    source_window = source_model(config).get("context_length")
+    return {"version": 1, "window": window_limits(settings, source_window) if source_window else None, "installed": True, "configured": config.get("context", {}).get("engine") == "emberfold",
             "home": str(home_path()), "node": binary, "route": display_route(route), "settings": settings,
             "previous_engine": config.get("context", {}).get("engine", "compressor"), "errors": errors,
             "memory_provider_unchanged": config.get("memory", {}).get("provider", "builtin")}
@@ -186,15 +199,18 @@ def setup(args, ctx):
         before = preflight(ctx)
     if before["errors"]:
         raise EmberfoldError("PREFLIGHT_FAILED: " + "; ".join(before["errors"]))
-    proposal = {"proposal": {"engine": "emberfold", "profile": args.profile, "home": before["home"], "route": before["route"],
-                        "settings": before["settings"], "memory_provider": "unchanged", "fallback": "preserve-and-report",
+    profile = args.profile or before["settings"]["profile"]
+    proposal = {"proposal": {"engine": "emberfold", "profile": profile, "home": before["home"], "route": before["route"],
+                        "settings": {**before["settings"], "profile": profile}, "memory_provider": "unchanged", "fallback": "preserve-and-report",
                         "model_check": "synthetic history only", "restart": bool(args.restart)}}
     print(json.dumps(proposal, indent=2), file=sys.stderr if args.json else sys.stdout)
     if not _confirm("Run the synthetic model check and configure Emberfold for this home?", args.yes):
         return {"configured": False, "changed": False}
     config = read_config()
-    settings = settings_from(config)
-    settings["profile"] = args.profile
+    settings = _setup_settings(config)
+    if settings != before["settings"]:
+        raise EmberfoldError("CONFIGURATION_CHANGED: rerun setup")
+    settings["profile"] = profile
     route = auxiliary_route(config)
     if not settings.get("tokenizer_url") and route["base_url"]:
         parsed = urllib.parse.urlsplit(route["base_url"])

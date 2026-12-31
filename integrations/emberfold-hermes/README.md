@@ -19,7 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This guide covers Hermes plugin 0.4.0, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
+This guide covers Hermes plugin 0.5.0, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
 Node dependency question during installation. If dependencies were skipped, run
@@ -42,7 +42,8 @@ the default home is not necessarily `profiles/default`.
 
 For a named Hermes profile, use `hermes -p example-agent emberfold setup` and the
 same prefix for subsequent commands. The plugin's `setup --profile general`,
-`creative`, or `reflective` selects a continuity policy, not a Hermes home.
+`creative`, or `reflective` selects a continuity policy. Omitting the option
+keeps the current policy and uses `general` for an unconfigured profile.
 
 ### Readiness and troubleshooting
 
@@ -89,14 +90,26 @@ request summarizes a bounded portion of the older history. Later exchanges
 remain verbatim in either case. If that work leaves the request over the hard
 limit, Emberfold can retry with more history within the same deadline.
 
+Automatic preflight counts the rendered request, including tool results that
+arrived after Hermes's last estimate. When the request exceeds the safe input
+budget, Emberfold can make room for a reply by omitting stored plain-text reasoning
+from older assistant messages in the active replay. The original rows remain
+in Hermes. The current turn, protected messages, structured reasoning, tool
+calls, results and the existing checkpoint stay intact. This path requires a
+fitting result and more than 5% token savings for the same number of messages.
+It does not run during manual compaction or a rebuild. It defers another
+automatic attempt so the model can respond to the current result. Automatic
+summary passes that would grow the rendered request leave it unchanged.
+
 When older exchanges cannot free enough, automatic compaction also summarizes finished
 steps of the running turn. A step is one assistant message with its tool results. The
 turn's request stays word for word, and so do the newest messages within `protect_last_n`.
 If that is still not enough, the recent exchanges are summarized too. One very long turn
 can therefore be compacted as often as it needs.
 
-A turn that already uses tools is compacted to about 82% of the trigger, so it pauses less
-often. Compaction at the start of a turn frees less, as before.
+With the legacy input-budget ratio, a turn that already uses tools aims for about 82% of
+the trigger. Percentage scheduling uses the same explicit target at the start of a turn
+and after tool calls.
 A very long exchange gives up only the steps needed to get there. The messages within
 `protect_last_n` give way only when the turn would otherwise stop: the request no longer
 fits, or Hermes allows no other pass. The newest messages, up to six, stay even then.
@@ -111,6 +124,12 @@ applies when the settings changed since the last checkpoint, or when Hermes shor
 conversation past `compression.hygiene_hard_message_limit` and left out the checkpoint.
 Hermes then shows the reason. A clipped request must match the saved tail by identity.
 An altered checkpoint or a concurrent head change requires a fresh transcript.
+
+When Hermes supplies a token count at the input limit and a full summary or
+invalid response prevents automatic compaction, Emberfold reports a refused
+pass to Hermes and keeps the input.
+Hermes still applies its overflow guard. A provider-confirmed overflow or a
+failed manual request can still require intervention.
 
 When even the newest messages exceed the safe input limit, automatic compaction leaves
 every message as it was, reports the real size, and has Hermes show the reason.
@@ -181,10 +200,55 @@ also keep linked groups together. Decisions, canon and explicit prohibitions sta
 in the summary. If no safe group can leave, SUMMARY_CAPACITY preserves the input
 and reports the limit. Exact protections remain separate from summary wording.
 
+When an observation cannot fit, the Hermes handoff can include a short
+`recall_hints` entry. It gives up to three keywords shared by the observation
+and its cited sources, or a tool name or generic label when none match.
+These cues point to the original evidence. They do not preserve omitted prose
+or establish outcomes. Failed portions and uncovered sources supply no hints.
+
+Up to 80 recent distinct hints share a 4 KiB directory outside the summary.
+The plugin counts the entire rendered request including the directory. It can
+drop the hints to respect the context limit, preserve progress or reach the
+configured target. Rebuilds derive fresh hints from originals. The Hermes
+adapter reads both the original version 1 handoff and version 2 with hints.
+The core checkpoint schema stays the same. Older plugins cannot open a
+version 2 handoff. Check [rollback compatibility](#upgrade-rollback-and-removal)
+before changing versions.
+
 A large pass runs in portions, oldest first. Each portion ends with a complete checkpoint.
 If a later one fails or the time runs short, the pass keeps what it has and the remaining
-messages stay in the conversation. The shorter wording is requested at most once per pass.
-All calls share the operation deadline.
+messages stay in the conversation. At 95% of the summary budget, a pass that
+already fits the context window starts with a smaller portion. An oversized
+finished exchange can give up complete tool steps while its request and final
+answer stay in the conversation.
+
+When a nearly full checkpoint cannot accept the required evidence for a group
+of finished steps, the worker leaves the cited steps in the conversation with
+all their tool results. It also keeps the evidence for a new correction or
+unresolved task that would otherwise be omitted. The worker can offer the
+remaining complete steps in that group to the summarizer once more with
+fresh citations, then continue to later groups. This never executes a tool.
+Only successful portions contribute source IDs and new links.
+If no group fits, the previous checkpoint remains in effect.
+
+When the checkpoint is nearly full, automatic passes can reconsider earlier
+steps individually, largest first. If a single older transaction would free
+more space than the next batch of newer evidence, the worker can try it
+first. At most one such step precedes each new batch, and only when the
+`max_passes` limit allows another portion. Only successful portions count
+toward the estimated reduction. A deferred step stays marked as older
+evidence after restart. It cannot close or replace a more recent item.
+
+The worker estimates the cost of another portion from the slowest of the
+last three summary calls. This lets a temporary queue delay age out. Edits
+and review consume time from the same deadline.
+
+The worker normally saves the one reviewed rewrite for the final portion.
+If an earlier portion would fail or omit every addition, it can use that
+rewrite instead. The worker can also shorten checkpoint-local item IDs
+without rewriting prose. It reserves all previous and incoming IDs, remaps
+dependent links, and preserves original message IDs. A proposed edit cannot remove the explicit prohibition that
+protects a record from omission. All calls share the operation deadline.
 The summarizer usage in the last successful result includes counts of incremental,
 consolidation and review calls when used.
 
@@ -219,8 +283,21 @@ It does not directly edit the transcript or claim publication before that commit
 The read-only `emberfold_recall` model tool recovers at most 16 cited messages
 and 64 KiB from the current conversation, never arbitrary files or URLs.
 
-Use `{"message_ids":["source-id"]}` for specific sources. To narrow a recovery
-check, use `{"uncertain_effects":true}` alone. The tool searches the validated
+Use `{"message_ids":["source-id"]}` for specific sources. For additional details,
+pass `{"detail_id":"0123456789ab"}` with an ID from the handoff, or use
+`{"list_details":true}` alone to list hints and up to 32 recently covered
+complete tool transactions. If a hint cites only part of an older transaction,
+the list can also show up to 32 such transactions with their companion calls
+and results. Each transaction is limited to 32 messages. Each inline row has
+the form `[detail_id, keywords, positions]`. In the listing, the `at` positions
+start at 1 in the checkpoint's `source_message_ids`. The transaction list works
+on older checkpoints too. A detail lookup returns the unverified sources
+without reasoning, or their IDs for smaller requests if the output would
+exceed the limits. When a session still advertises the old tool schema, a
+single `{"message_ids":["@detail:0123456789ab"]}` resolves a hint printed in
+the active handoff. A real message ID always takes precedence.
+
+To narrow a recovery check, use `{"uncertain_effects":true}` alone. The tool searches the validated
 checkpoint sources for explicit unknown or partial effects, including recorded
 timeouts and structured completion-unknown errors. A skipped call, a denial,
 a nonzero exit or a mention of a timeout in ordinary output alone does not qualify.
@@ -239,12 +316,58 @@ making a read-only check of an unresolved effect. An empty list cannot establish
 success or failure. The tool cannot authorize retries, dispatch external checks
 or constrain other tools.
 
+## Source window percentages
+
+Use these settings to start automatic compaction at 60% of the active source
+model's full context window and aim for strictly less than 50%. Merge them
+into the existing settings, preserving other keys.
+
+```yaml
+plugins:
+  entries:
+    emberfold-hermes:
+      settings:
+        trigger_percent: 60
+        target_percent: 50
+```
+
+| Source window | Start at | Target at most |
+| ---: | ---: | ---: |
+| 128,000 | 76,800 | 63,999 |
+| 393,216 | 235,930 | 196,607 |
+| 400,000 | 240,000 | 199,999 |
+
+Hermes supplies the source window on a model switch or context correction.
+The auxiliary summarizer's window affects only the summary requests. The
+trigger rounds up, and the target is the largest whole count below the target
+percentage. Both respect the hard input ceiling after output and safety
+reserves. Use integer percentages with
+`0 < target_percent < trigger_percent <= 100`.
+
+Fresh setup defaults to 60 and 50 when neither a plugin `trigger_ratio` nor an
+explicit `compression.threshold` is set. Hermes's built-in default threshold
+alone does not override these defaults. Existing ratio configurations retain
+their original behavior until a percentage is supplied. Keep any existing
+`trigger_ratio` in place because it remains part of the checkpoint policy.
+The percentage keys take precedence for scheduling and can change without a
+checkpoint rebuild.
+
+An automatic pass can make partial progress. After Hermes commits a partial
+checkpoint, the engine can continue below the start threshold until it reaches
+the target. The continuation hint is scoped to the committed checkpoint, window
+size and percentages. It expires on a different head or window. Time limits,
+host pass limits and protected work can stop progress. Use `hermes emberfold
+status --json` to see the configured `window` and the last active
+`runtime.window`. A successful pass reports `target_reached` and the actual
+rendered count in its result. Manual compression remains available below the
+automatic trigger.
+
 ## Configuration and limits
 
 Settings live under `plugins.entries.emberfold-hermes.settings`; setup records
 effective values so changes to built-in compressor settings do not silently
 change an existing Emberfold policy. Available settings include `profile`
-(`general`, `creative`, `reflective`), `trigger_ratio`, `recent_exchanges`,
+(`general`, `creative`, `reflective`), `trigger_percent`, `target_percent`, legacy `trigger_ratio`, `recent_exchanges`,
 `protect_first_n`, `protect_last_n`, summarizer input/output/summary token budgets,
 `output_reserve_tokens`, `safety_tokens`, `timeout_seconds`, `max_passes`,
 `require_measured_tokens`, and `tokenizer_url`.
@@ -310,14 +433,22 @@ transcripts, or operational inventories belong in the public repository.
 
 ## Upgrade, rollback, and removal
 
-Review the new release, back up private settings, then reinstall the same source
+Version 0.5.0 can open checkpoints written by 0.4.0. A new handoff with
+recall hints uses adapter format 2. **Do not install 0.4.0 over sessions with
+format 2 handoffs.** It cannot read them. It also rejects the new percentage
+settings. To leave Emberfold, switch to the previous Hermes engine using the
+configuration rollback below, or retain a compatible plugin. Never replace
+a live session database with a pre-upgrade backup to change the reader.
+
+Review the new release, back up private settings and transcripts, then reinstall the same source
 with `--force --ref NEW_FULL_COMMIT`. Pinned installs do not track branch tips.
 Review the separate Node dependency consent again: a forced reinstall can remove
 the previous `node_modules`, even for the same pin. Run `setup --check --json` and
 explicitly repair dependencies before any model turn, retaining the existing
 continuity policy as described above. Restart the same gateway and verify a real
-session, compaction, recall, and `status` again. Keep the previous exact plugin
-commit for version rollback. Do not overwrite release tags or package versions.
+session, compaction, recall, and `status` again. Only return to an older plugin
+after verifying it can read all current handoffs and configuration in an
+isolated home. Do not overwrite release tags or package versions.
 
 ```bash
 hermes emberfold rollback --yes

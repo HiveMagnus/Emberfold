@@ -140,11 +140,22 @@ export function additions(text, previous, excerpts, earlier) {
 const importance = {
     observation: 0, hypothesis: 0, status: 1, behavior_change: 2, canon: 3, decision: 4, open_item: 5, correction: 6
 };
+const prohibition = /\b(?:must not|never|do not|prohibited|forbidden)\b/iu;
+function requiredItem(item) {
+    return item.kind === 'decision' || item.kind === 'canon' || prohibition.test(item.text);
+}
+/** Keep the complete steps behind constraints, unfinished work and linked
+ * evidence together. The caller can offer other steps to the summarizer. */
+export function requiredSources(items) {
+    const linked = new Set(items.flatMap(item => [...item.supersedes, ...item.resolves]));
+    return new Set(items.filter(item => requiredItem(item) || item.kind === 'open_item' ||
+        item.epistemic_status === 'unresolved' || item.kind === 'correction' ||
+        item.supersedes.length || item.resolves.length || linked.has(item.id)).flatMap(item => item.source_message_ids));
+}
 /**
- * The last resort when a merged update exceeds the budget and shorter wording was not accepted. It leaves out whole
- * records, the least important kinds first and the oldest first within a kind. Every remaining record keeps its exact
- * body. Linked records leave together, so a settled item never looks open again. The checkpoint still covers the
- * sources of the records left out, so recall returns them exactly.
+ * Leave out whole groups, the least important first and the oldest first within a kind.
+ * Linked records leave together so a settled item never looks open again. Recall still
+ * returns the exact sources. Only separately reviewed wording changes are allowed.
  */
 export function makeRoom(previous, added, sources, budget) {
     const all = [...previous.items, ...added];
@@ -163,8 +174,7 @@ export function makeRoom(previous, added, sources, budget) {
         if (!targets.has(item.id))
             rank.set(root(item.id), Math.max(rank.get(root(item.id)) ?? 0, importance[item.kind]));
     const groups = [...rank].sort((left, right) => left[1] - right[1]).map(([id]) => id);
-    const required = new Set(all.filter(item => item.kind === 'decision' || item.kind === 'canon' ||
-        /\b(?:must not|never|do not|prohibited|forbidden)\b/iu.test(item.text)).map(item => root(item.id)));
+    const required = new Set(all.filter(requiredItem).map(item => root(item.id)));
     const removed = new Set();
     for (const id of required.size ? groups : groups.slice(0, -1)) {
         if (required.has(id))
@@ -256,6 +266,9 @@ export function consolidation(previous, added, budget) {
     return { items, minimum_bytes_to_save: excess * 3 };
 }
 function preservesLiterals(original, text) {
+    // A shorter prohibition must remain protected on subsequent passes too.
+    if (prohibition.test(original) !== prohibition.test(text))
+        return false;
     // A trace can be entirely lowercase hexadecimal letters, with no digits.
     if (traces(original).join(',') !== traces(text).join(','))
         return false;
@@ -364,7 +377,7 @@ export function proposeEdits(text, previous) {
         invalid('no safe edits');
     return proposals.map(({ replacement: item }) => ({ id: item.id, original: byId.get(item.id).text, shorter: item.text }));
 }
-export function consolidate(review, changes, previous, added, sources, budget) {
+export function consolidate(review, changes, previous, added, sources, budget, fallback) {
     const { verified_ids } = Review.parse(JSON.parse(review));
     const verified = new Set(verified_ids);
     if (verified.size !== verified_ids.length || verified_ids.some(id => !changes.some(change => change.id === id)))
@@ -377,17 +390,47 @@ export function consolidate(review, changes, previous, added, sources, budget) {
         replaced.set(change.id, { ...byId.get(change.id), text: change.shorter });
         const items = rewriteLinks(previous.items, replaced, added);
         if (fits(items, budget))
-            return validateSummary({ items }, sources, previous);
+            return { summary: validateSummary({ items }, sources, previous), omitted: [] };
         // Review individual records before packing, so neither the model nor a rewrite
         // can alter the citation labels that the adapter generated.
         const updates = items.slice(previous.items.length);
         const packed = packObservations({ items: items.slice(0, previous.items.length) }, updates, sources, budget);
         if (packed)
-            return validateSummary(packed, sources, previous);
+            return { summary: validateSummary(packed, sources, previous), omitted: [] };
     }
-    return invalid('consolidation cannot fit');
+    if (!replaced.size || retainsAddition(fallback, added))
+        return fallback;
+    return compactLabels(previous, added, sources, budget, fallback, replaced);
 }
-function rewriteLinks(retained, replaced, added) {
+export function retainsAddition(room, added) {
+    return !!room && added.some(item => !room.omitted.some(omitted => omitted.id === item.id));
+}
+/** A small edit can change many dependent links. Reclaim space from local labels
+ * when otherwise no new evidence would survive, even if there's no time for review. */
+export function compactLabels(previous, added, sources, budget, fallback, replaced = new Map()) {
+    const items = rewriteLinks(previous.items, replaced, added, true);
+    if (fits(items, budget))
+        return { summary: validateSummary({ items }, sources, previous), omitted: [] };
+    const prior = { items: items.slice(0, previous.items.length) };
+    const room = makeRoom(prior, items.slice(previous.items.length), sources, budget);
+    // Do not trade an existing record for a new one when the original fit kept it.
+    if (!room || (fallback && (!retainsAddition(room, added) ||
+        room.omitted.some(item => !added.some(update => update.id === item.id)))))
+        return fallback;
+    return { summary: validateSummary(room.summary, sources, previous), omitted: room.omitted };
+}
+function rewriteLinks(retained, replaced, added, compact = false) {
+    // Item IDs are local to a summary. Never reuse an old or proposed ID for
+    // another body, and never abbreviate a source message ID.
+    const taken = new Set([...retained, ...added].map(item => item.id));
+    let sequence = 0;
+    const freshId = () => {
+        let id;
+        do {
+            id = 'r' + (++sequence).toString(36);
+        } while (taken.has(id));
+        return id;
+    };
     const byId = new Map(retained.map(item => [item.id, item]));
     // A changed body needs a new identity, as do all transitive dependents whose links change.
     const ids = new Map();
@@ -400,7 +443,9 @@ function rewriteLinks(retained, replaced, added) {
             return id;
         const item = replaced.get(id) ?? original;
         const body = { ...item, resolves: item.resolves.map(rewrite), supersedes: item.supersedes.map(rewrite) };
-        const next = canonical(body) === canonical(original) ? id : 'c-' + sha256(canonical(body)).slice(0, 20);
+        const unchanged = canonical(body) === canonical(original);
+        const next = unchanged && (!compact || id.length <= 2) ? id :
+            compact ? freshId() : 'c-' + sha256(canonical(body)).slice(0, 20);
         ids.set(id, next);
         return next;
     };

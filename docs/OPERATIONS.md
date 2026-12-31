@@ -200,14 +200,17 @@ Record installed, configured, active, and healthy states separately. Keep native
 session evidence and installed digests distinct from cached management inventory.
 Run the isolated pilot before selecting a production home; preserve stronger
 existing protection settings and leave unrelated profiles and memory providers
-unchanged. Configuration and plugin-version rollback never discard newer messages.
+unchanged. Test downgrade compatibility with the current transcript before
+changing plugin versions. Hermes plugin 0.4.0 cannot read format 2 handoffs
+with recall hints. Use a compatible reader or roll back the engine selection
+without restoring older session data.
 
 ## Independent release streams
 
 The library, JSON CLI, and service are at `0.11.3`; the service image is a
 linux/amd64 and linux/arm64 index with a build provenance attestation. Its
 runtime stage ships only Node: npm, npx, Corepack, Yarn, and apt are removed,
-so install nothing inside a running container. Hermes plugin `0.4.0` pins core `0.11.3`.
+so install nothing inside a running container. Hermes plugin `0.5.0` pins core `0.11.3`.
 The plugin has its own [release stream](https://github.com/HiveMagnus/Emberfold/releases)
 under `hermes-v*` tags. Use the selected release's full-commit installation instructions,
 metadata, archive, and SHA-256 checksums, then reinstall the pinned lockfile
