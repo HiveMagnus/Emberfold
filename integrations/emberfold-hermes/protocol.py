@@ -84,7 +84,7 @@ def worker(operation, payload, callback, *, provider="hermes", model="configured
                     if set(message) != {"version", "result"}:
                         raise EmberfoldError("PROTOCOL_RESULT")
                     return message["result"]
-                if message.get("id") != expected_id or expected_id > 4096 or message["method"] not in {"count", "summarize"}:
+                if message.get("id") != expected_id or expected_id > 4096 or message["method"] not in {"count", "summarize", "summary_rejected"}:
                     raise EmberfoldError("PROTOCOL_CALLBACK")
                 result = callback(message["method"], message["params"])
                 if cancelled and cancelled():

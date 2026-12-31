@@ -415,6 +415,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(prompts[0]["excerpts"], prompts[1]["excerpts"])
         self.assertNotIn("rejected_candidate", prompts[1])
         self.assertIn("validation_error", prompts[1])
+        self.assertEqual(self.engine.last_result["summarizer_usage"]["rejections"], {"full.invalid_json": 1})
 
     def test_fits_an_over_budget_valid_summary_without_splitting_corrections(self):
         messages = self.initial()
@@ -1157,6 +1158,199 @@ class EngineTests(unittest.TestCase):
                 out = self.engine.compress(active, force=True)
                 self.assertEqual([x["id"] for x in engine_module.checkpoint_in(out)["summary"]["items"]], ["task", "good"])
 
+    def submission_history(self, results=None):
+        messages = self.initial()
+        messages[1]["content"] = "Track JOB-42."
+        messages[2]["content"] = "JOB-41, JOB-42, JOB-43 and JOB-44 are pending."
+        messages[3]["content"] = "Track JOB-43."
+        prior = [self.addition(id=name, kind=kind, text=row["content"], source_message_ids=[row["message_uid"]],
+                               historical_status="historical_unverified")
+                 for name, kind, row in [("task", "open_item", messages[1]), ("batch", "status", messages[2]),
+                                         ("other", "open_item", messages[3])]]
+        messages[7]["content"] = "Submit JOB-42."
+        if results is None:
+            results = [{"output": "JOB-42 completed. Receipt stored. trace=abc123", "exit_code": 0}]
+        transactions = []
+        for index, result in enumerate(results, 1):
+            suffix = "" if index == 1 else f"-{index}"
+            transactions.extend([
+                {"message_uid": "submit" + suffix, "role": "assistant", "content": None, "tool_calls": [
+                    {"id": "call" + suffix, "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+                {"message_uid": "receipt" + suffix, "role": "tool", "tool_call_id": "call" + suffix,
+                 "content": json.dumps(result)}])
+        messages[8:8] = transactions
+        self.database.commit(messages)
+        self.database.originals = copy.deepcopy(self.database.active)
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": prior})
+        active = self.adopt(self.engine.compress(messages, force=True)) + turns(100, 5)
+        self.database.commit(active)
+        return active, prior
+
+    def test_trace_survives_grouped_rejections_and_restart(self):
+        failures = [{"output": "JOB-42 rejected before write.", "exit_code": 2} for _ in range(3)]
+        failures[-1].update(output="JOB-42 rejected before write. trace=945047e156", recovery="Stop. " * 100)
+        active, prior = self.submission_history(failures)
+        item = self.addition(text="JOB-42 rejected before write on all three attempts.", source_message_ids=["3", "5", "7"])
+        with patch.object(self.llm, "complete_structured", return_value=self.structured_reply({"items": [item]})) as llm:
+            output = self.engine.compress(active, force=True)
+        self.assertEqual(llm.call_count, 1)
+        prompt = json.loads(llm.call_args.kwargs["input"][0]["text"])
+        self.assertIn("trace=945047e156", prompt["excerpts"][6]["text"])
+        self.assertIn("Excerpt shortened", prompt["excerpts"][6]["text"])
+        self.adopt(output)
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        items = engine_module.checkpoint_in(self.database.active)["summary"]["items"]
+        ids = ["receipt", "receipt-2", "receipt-3"]
+        self.assertEqual(items, [*prior, {**item, "text": item["text"] + " Cited tool trace=945047e156.",
+                         "historical_status": "historical_unverified", "source_message_ids": ids}])
+        recalled = json.loads(restarted.handle_tool_call("emberfold_recall", {"message_ids": ids}))
+        self.assertEqual([json.loads(row["content"]) for row in recalled["messages"]], failures)
+
+    def test_trace_uses_last_cited_tool_in_source_order_only(self):
+        active, _ = self.submission_history([
+            {"output": "JOB-42 failed. trace=11111111"},
+            {"output": "JOB-42 failed. trace_id=AcDeF234"},
+            {"output": "JOB-42 failed.", "recovery": "trace=33333333"},
+            {"output": "JOB-43 failed. trace=44444444"},
+        ])
+        def observation(name, ids, text="JOB-42 failed."):
+            return self.addition(id=name, text=text, source_message_ids=ids)
+        rows = [observation("ordered", ["5", "3"]), observation("no-final", ["3", "7"]),
+                observation("other-job", ["9"]), observation("multi", ["5"], "JOB-42 and JOB-43 failed."),
+                observation("already", ["5"], "JOB-42 failed. trace=AcDeF234"),
+                observation("uncited", ["1", "2"])]
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": rows})
+        items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"][-len(rows):]
+        self.assertEqual(items[0]["text"], "JOB-42 failed. Cited tool trace=AcDeF234.")
+        self.assertEqual([x["text"] for x in items[1:]], [x["text"] for x in rows[1:]])
+
+    def test_trace_in_full_summary_requires_unambiguous_tool_evidence(self):
+        messages = self.tool_heavy_opening()
+        rows = []
+        messages[0]["content"] = json.dumps({"output": "TASK-8 failed. trace=fedcba98"})
+        for i, output in enumerate(["TASK-8 failed. trace=deadbeef", "TASK-8 and TASK-9 trace=87654321",
+                                    "TASK-8 trace=12345678 trace=abcdefab", "TASK-8 trace=" + "a" * 33,
+                                    "TASK-8 trace=01234567-suffix"]):
+            messages[2 + 2*i]["content"] = json.dumps({"output": output})
+            rows.append(self.addition(id=f"item-{i}", text="TASK-8 failed.", kind="status",
+                historical_status="historical_unverified", source_message_ids=[f"open-result-{i}"]))
+        rows.append({**rows[0], "id": "user", "source_message_ids": ["opening"]})
+        self.database.commit(messages)
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": rows})
+        items = engine_module.checkpoint_in(self.engine.compress(messages, force=True))["summary"]["items"]
+        self.assertEqual(items[0]["text"], "TASK-8 failed. Cited tool trace=deadbeef.")
+        self.assertEqual(items[1:], rows[1:])
+
+    def test_trace_never_overflows_a_valid_item_or_displaces_a_fact(self):
+        messages = self.tool_heavy_opening()
+        messages[2]["content"] = json.dumps({"output": "TASK-8 failed. trace=abcdef12"})
+        self.database.commit(messages)
+        for length in [100, 4000]:
+            item = self.addition(id="status", kind="status", text="TASK-8 failed.".ljust(length, "x"),
+                historical_status="historical_unverified", source_message_ids=["open-result-0"])
+            summary = {"items": [item]}
+            self.engine.settings["summary_max_tokens"] = ((len(engine_module.canonical(summary).encode())+2)//3 + 64
+                                                           if length == 100 else 4000)
+            with patch.object(self.llm, "complete_structured", create=True, return_value=self.structured_reply(summary)) as llm:
+                result = self.engine.compress(messages, force=True)
+            self.assertEqual(llm.call_count, 1)
+            self.assertEqual(engine_module.checkpoint_in(result)["summary"], summary)
+
+    def test_trace_with_no_digits_survives_later_consolidation(self):
+        messages = self.tool_heavy_opening()
+        messages[2]["content"] = json.dumps({"output": "TASK-8 failed. trace=deadbeef"})
+        self.database.commit(messages)
+        first = self.addition(id="status", kind="status", text="TASK-8 failed." + " Reported event." * 35,
+                              historical_status="historical_unverified", source_message_ids=["open-result-0"])
+        self.engine.settings["summary_max_tokens"] = (len(engine_module.canonical({"items": [first]})) + 2) // 3 + 100
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [first]})
+        active = self.adopt(self.engine.compress(messages, force=True)) + turns(100, 5)
+        self.database.commit(active)
+        calls = []
+
+        def shorten(**kw):
+            fields = kw["json_schema"]["properties"]
+            calls.append(list(fields))
+            if "edits" in fields:
+                return self.structured_reply({"edits": [{"id": "status", "text": "TASK-8 failed."}]})
+            if "verified_ids" in fields:
+                return self.structured_reply({"verified_ids": ["status"]})
+            return self.structured_reply({"items": [self.addition(text="Another routine observation.")]})
+
+        self.llm.complete_structured = shorten
+        items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+        self.assertEqual(calls, [["items"], ["edits"]])
+        self.assertEqual(items, [{**first, "text": first["text"] + " Cited tool trace=deadbeef."}])
+
+    def test_completion_cannot_borrow_a_second_tickets_receipt(self):
+        active, prior = self.submission_history([{"output": "JOB-42 completed."}, {"output": "JOB-43 completed."}])
+        for field in ("resolves", "supersedes"):
+            item = self.addition(text="JOB-42 completed.", source_message_ids=["3", "5"], **{field: ["task", "other"]})
+            self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [item]})
+            with self.subTest(field=field):
+                items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+                self.assertEqual(items[:-1], prior)
+                self.assertEqual(items[-1][field], ["task"])
+
+    def test_consolidation_preserves_every_trace_in_order(self):
+        messages = self.tool_heavy_opening()
+        first = self.addition(id="status", kind="status", text="TASK-8 failed. trace=deadbeef (trace=feedface)." +
+                              " Reported event." * 35, historical_status="historical_unverified", source_message_ids=["open-result-0"])
+        messages[2]["content"] = json.dumps({"output": first["text"]})
+        self.database.commit(messages)
+        self.engine.settings["summary_max_tokens"] = (len(engine_module.canonical({"items": [first]})) + 2) // 3 + 100
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [first]})
+        active = self.adopt(self.engine.compress(messages, force=True)) + turns(100, 5)
+        self.database.commit(active)
+        def shorten(**kw):
+            fields = kw["json_schema"]["properties"]
+            if "edits" in fields:
+                return self.structured_reply({"edits": [{"id": "status", "text": "TASK-8 failed. trace=deadbeef."}]})
+            if "verified_ids" in fields:
+                return self.structured_reply({"verified_ids": ["status"]})
+            return self.structured_reply({"items": [self.addition(text="Routine check.")]})
+        self.llm.complete_structured = shorten
+        items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+        self.assertEqual(items, [first])
+
+    def test_completion_keeps_receipt_and_only_supported_links(self):
+        active, prior = self.submission_history()
+        for links, resolves, supersedes in [
+                (dict(resolves=["task"], supersedes=["batch"]), ["task"], []),
+                (dict(resolves=["task", "other"]), ["task"], []),
+                (dict(supersedes=["other", "task", "batch"]), [], ["task"])]:
+            receipt = self.addition(text="JOB-42 completed. Receipt stored. trace=abc123", source_message_ids=["3"], **links)
+            with self.subTest(links=links), patch.object(self.llm, "complete_structured",
+                    return_value=self.structured_reply({"items": [receipt]})) as llm:
+                output = self.engine.compress(active, force=True)
+                self.assertEqual(llm.call_count, 1)
+                items = engine_module.checkpoint_in(output)["summary"]["items"]
+                self.assertEqual(items, [*prior, {**receipt, "historical_status": "historical_unverified",
+                    "source_message_ids": ["receipt"], "resolves": resolves, "supersedes": supersedes}])
+                limitations = " ".join(self.engine.last_result["limitations"])
+                self.assertIn("Removed summary links", limitations)
+                self.assertNotIn("Excluded unsupported summary items", limitations)
+
+    def test_completion_without_supported_links_remains_an_observation(self):
+        active, prior = self.submission_history()
+        receipt = self.addition(text="JOB-42 completed.", source_message_ids=["3"], supersedes=["batch"])
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [receipt]})
+        output = self.engine.compress(active, force=True)
+        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"], [
+            *prior, {**receipt, "historical_status": "historical_unverified", "source_message_ids": ["receipt"],
+                     "supersedes": []}])
+
+    def test_completion_cannot_expand_a_receipt_to_the_batch(self):
+        active, prior = self.submission_history()
+        wrong = self.addition(text="JOB-41, JOB-42, JOB-43 and JOB-44 completed.", source_message_ids=["3"],
+                              resolves=["task"], supersedes=["batch"])
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [wrong]})
+        with self.assertRaisesRegex(protocol.EmberfoldError, "INVALID_SUMMARY"):
+            self.engine.compress(active, force=True)
+        self.assertEqual(engine_module.checkpoint_in(self.database.active)["summary"]["items"], prior)
+
     def test_full_budget_cannot_reopen_a_resolved_task(self):
         self.engine.settings["summary_max_tokens"] = 230
         messages = self.initial()
@@ -1226,6 +1420,90 @@ class EngineTests(unittest.TestCase):
         self.adopt(result)
         recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["user-3"]}))
         self.assertEqual(recalled["messages"][0]["content"], active[2]["content"])
+
+    def test_output_limit_retries_only_new_evidence_and_discards_the_partial_answer(self):
+        active, prior = self.structured_history()
+        # A provider-reported cutoff is unsafe even at a parseable boundary.
+        partial = self.structured_reply({"items": [self.addition(text="DO_NOT_REPLAY")]})
+        partial.finish_reason = "length"
+        good = self.structured_reply({"items": [self.addition()]})
+        with patch.object(self.llm, "complete_structured", side_effect=[partial, good]) as llm:
+            result = self.engine.compress(active, force=True)
+        first, repair = [call.kwargs for call in llm.call_args_list]
+        before, retry = [json.loads(call["input"][0]["text"]) for call in (first, repair)]
+        self.assertEqual(first["max_tokens"], repair["max_tokens"])
+        self.assertEqual(first["json_schema"], repair["json_schema"])
+        self.assertEqual(before["excerpts"], retry["excerpts"])
+        self.assertEqual(before["previous"], retry["previous"])
+        self.assertIn("Output limit", retry["validation_error"])
+        self.assertIn("only the additions", retry["repair_instruction"])
+        self.assertIn("Output space is tight", repair["system_prompt"])
+        self.assertNotIn("DO_NOT_REPLAY", str(repair))
+        self.assertNotIn("rejected_candidate", retry)
+        self.assertEqual(engine_module.checkpoint_in(result)["summary"]["items"], [
+            prior, self.addition(source_message_ids=["user-3"], historical_status="historical_unverified")])
+        usage = self.engine.last_result["summarizer_usage"]
+        self.assertEqual(usage["rejections"], {"incremental.output_limit": 1})
+        self.assertEqual(usage["calls"], 2)
+
+    def test_two_truncated_updates_keep_the_committed_head_and_record_only_categories(self):
+        active, _ = self.structured_history()
+        original = copy.deepcopy(self.database.originals)
+        path = engine_module.data_path(self.home)
+        head_path = next(path.glob("*.head.json"))
+        head = head_path.read_bytes()
+        cap = self.engine.settings["summarizer_output_tokens"]
+        def limited(text):
+            # Some host adapters expose token counts without a finish reason.
+            return types.SimpleNamespace(text=text, usage=types.SimpleNamespace(output_tokens=cap))
+        cut = limited('{"items":[{"id":"SENSITIVE_FRAGMENT","source_message_ids":["1"')
+        with patch.object(self.llm, "complete_structured", side_effect=[cut, limited("")]) as llm:
+            with self.assertRaisesRegex(protocol.EmberfoldError, "^INVALID_SUMMARY$"):
+                self.engine.compress(active, force=True)
+        self.assertEqual(llm.call_count, 2)
+        self.assertEqual(self.database.originals, original)
+        self.assertEqual(self.database.active, active)
+        self.assertEqual(head_path.read_bytes(), head)
+        record = json.loads((path / "last-compaction.json").read_text())
+        self.assertEqual(record["summary_rejections"], {"incremental.output_limit": 2})
+        self.assertNotIn("SENSITIVE_FRAGMENT", str(record))
+        self.assertNotIn("SENSITIVE_FRAGMENT", str(llm.call_args.kwargs))
+        # A complete, valid document exactly at the limit is still usable.
+        with patch.object(self.llm, "complete_structured",
+                          return_value=limited(json.dumps({"items": [self.addition()]}))) as llm:
+            self.assertIsNotNone(engine_module.checkpoint_in(self.engine.compress(active, force=True)))
+        self.assertEqual(llm.call_count, 1)
+        self.assertEqual(json.loads((path / "last-compaction.json").read_text())["summary_rejections"], {})
+
+    def test_repair_distinguishes_schema_empty_and_json_errors_without_echoing_content(self):
+        active, _ = self.structured_history()
+        cases = [
+            (ValueError("Plugin LLM structured output did not match schema: PRIVATE_ERROR"), "schema"),
+            (self.structured_reply({"items": [{"text": "PRIVATE_ERROR"}]}), "schema"),
+            (types.SimpleNamespace(provider="synthetic", model="synthetic", text=""), "empty"),
+            (types.SimpleNamespace(provider="synthetic", model="synthetic", text='{"items": [PRIVATE_ERROR'), "invalid_json"),
+        ]
+        for bad, reason in cases:
+            with self.subTest(reason=reason), patch.object(self.llm, "complete_structured",
+                    side_effect=[bad, self.structured_reply({"items": [self.addition()]})]) as llm:
+                output = self.engine.compress(active, force=True)
+                self.assertIsNotNone(engine_module.checkpoint_in(output))
+                self.assertEqual(self.engine._summary_usage["rejections"], {"incremental." + reason: 1})
+                self.assertNotIn("PRIVATE_ERROR", str(llm.call_args.kwargs))
+                self.assertNotIn("PRIVATE_ERROR", str(self.engine.last_result))
+        with self.assertRaisesRegex(protocol.EmberfoldError, "PROTOCOL_CALLBACK"):
+            self.engine._callback("summary_rejected", {"mode": "incremental", "reason": "PRIVATE_ERROR"})
+
+    def test_truncation_retry_still_rejects_unsupported_completion(self):
+        active, _ = self.structured_history()
+        truncated = types.SimpleNamespace(provider="synthetic", model="synthetic", text="", finish_reason="length")
+        wrong = self.structured_reply({"items": [self.addition(text="JOB-42 completed.", resolves=["task"])]})
+        with patch.object(self.llm, "complete_structured", side_effect=[truncated, wrong]) as llm:
+            with self.assertRaisesRegex(protocol.EmberfoldError, "INVALID_SUMMARY"):
+                self.engine.compress(active, force=True)
+        self.assertEqual(llm.call_count, 2)
+        self.assertEqual(self.engine._summary_usage["rejections"], {"incremental.output_limit": 1, "incremental.closure": 1})
+        self.assertEqual(self.database.active, active)
 
     def test_reject_invalid_updates_without_publishing_even_on_retry(self):
         active, _ = self.structured_history()
@@ -1642,6 +1920,113 @@ class EngineTests(unittest.TestCase):
             opening.extend([{"role": "assistant", "message_uid": f"open-call-{index}", "content": None, "tool_calls": [call]},
                             {"role": "tool", "message_uid": f"open-result-{index}", "tool_call_id": call["id"], "content": f"Listing {index}. " * 60}])
         return [*opening, {"role": "assistant", "message_uid": "open-done", "content": "Catalogued."}, *turns()]
+
+    def test_selective_recall_after_restart_only_returns_marked_attempts(self):
+        messages = self.tool_heavy_opening()
+        results = [row for row in messages if row["role"] == "tool"]
+        for row, payload in zip(results, [
+            {"exit_code": 0, "output": "Receipt stored."},
+            {"exit_code": 2, "error": "rejected before write"},
+            {"status": "denied", "timed_out": True},
+            {"status": "error", "error": "completion unknown", "timed_out": True},
+            {"status": "error", "error": "completion unknown", "executed": False},
+            {"status": "error", "error": "completion unknown"},
+            {"output": '{"timed_out":true}', "exit_code": 0},
+            {"effect_disposition": "partial"},
+        ]):
+            row["content"] = json.dumps(payload)
+        results[8].update(effect_disposition="none", content='{"timed_out":true}')
+        results[9].update(effect_disposition="unknown", content="Interrupted after dispatch.")
+        results[10]["content"] = "completion unknown"
+        results[11]["content"] = '{"timed_out":"false"}'
+        # A narrative is not a tool outcome, even if it quotes a valid marker.
+        messages[0]["content"] = '{"timed_out":true}'
+        messages[7]["reasoning_content"] = "private reasoning"
+        self.database.commit(messages)
+        self.adopt(self.engine.compress(messages, force=True))
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        schema = restarted.get_tool_schemas()[0]
+        self.assertEqual(schema["parameters"]["properties"]["uncertain_effects"]["type"], "boolean")
+        before = copy.deepcopy(self.database.originals)
+        result = json.loads(restarted.handle_tool_call("emberfold_recall", {"uncertain_effects": True}))
+        self.assertEqual(result["historical_status"], "historical_unverified")
+        self.assertEqual(result["older_matches"], 0)
+        self.assertEqual(result["uncertain_result_ids"], [f"open-result-{i}" for i in (3, 5, 7, 9)])
+        expected = [row for i in (3, 5, 7, 9) for row in messages[1+2*i:3+2*i]]
+        self.assertEqual(result["messages"], [{k: v for k, v in row.items() if k != "reasoning_content"} for row in expected])
+        self.assertEqual(before, self.database.originals)
+
+    def test_selective_recall_validates_scope_and_evidence_even_without_matches(self):
+        def recall(**args):
+            return json.loads(self.engine.handle_tool_call("emberfold_recall", args))
+
+        for args in [{}, {"uncertain_effects": 1}, {"uncertain_effects": False}, {"uncertain_effects": "true"},
+                     {"uncertain_effects": True, "message_ids": ["user-0"]}, {"uncertain_effects": True, "all": True}]:
+            self.assertEqual(recall(**args), {"error": "RECALL_INVALID"})
+        self.assertEqual(recall(uncertain_effects=True), {"error": "RECALL_SCOPE_DENIED"})
+        self.adopt(self.engine.compress(self.initial(), force=True))
+        self.assertEqual(recall(uncertain_effects=True), {"messages": [], "uncertain_result_ids": [],
+                         "older_matches": 0, "historical_status": "historical_unverified"})
+        self.database.originals[1]["content"] = "modified original"
+        self.assertIn("error", recall(uncertain_effects=True))
+
+    def test_selective_recall_accepts_json_api_content_and_respects_skipped_calls(self):
+        row = {"role": "tool", "content": "Shortened display", "api_content": '{"timed_out":true}'}
+        self.assertTrue(engine_module.uncertain_result(row))
+        self.assertFalse(engine_module.uncertain_result({**row, "effect_disposition": "none"}))
+
+    def test_oversized_selective_recall_returns_only_validated_ids(self):
+        messages = self.tool_heavy_opening()
+        messages[2].update(effect_disposition="unknown", content="private payload " * 4200)
+        self.database.commit(messages)
+        output = self.engine.compress(messages, force=True)
+        self.adopt(output)
+        raw = self.engine.handle_tool_call("emberfold_recall", {"uncertain_effects": True})
+        result = json.loads(raw)
+        self.assertLessEqual(len(raw.encode()), 65536)
+        self.assertEqual(result["error"], "RECALL_OUTPUT_LIMIT")
+        self.assertEqual(result["message_ids"], ["open-call-0", "open-result-0"])
+        self.assertEqual(result["uncertain_result_ids"], ["open-result-0"])
+        self.assertNotIn("private payload", raw)
+        call = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": [result["message_ids"][0]]}))
+        self.assertEqual(call["messages"], [messages[1]])
+
+    def test_selective_recall_is_bounded_and_labels_older_matches(self):
+        messages = self.tool_heavy_opening()
+        for row in messages:
+            if row["role"] == "tool":
+                row["content"] = '{"status":"timeout"}'
+        self.database.commit(messages)
+        self.adopt(self.engine.compress(messages, force=True))
+        result = json.loads(self.engine.handle_tool_call("emberfold_recall", {"uncertain_effects": True}))
+        self.assertEqual(result["older_matches"], 4)
+        self.assertEqual(result["messages"], messages[9:25])
+        self.assertEqual(result["uncertain_result_ids"], [f"open-result-{i}" for i in range(4, 12)])
+
+    def test_selective_recall_uses_transcript_order_and_excludes_uncovered_results(self):
+        messages = self.tool_heavy_opening()
+        for row in messages:
+            if row["role"] == "tool":
+                row["effect_disposition"] = "unknown"
+        self.database.commit(messages)
+        # An older exchange may have been covered in a later pass.
+        checkpoint = {"source_message_ids": ["open-call-5", "open-result-5", "open-call-1", "open-result-1"]}
+        records, history = self.engine._covered_history(checkpoint, [])
+        self.assertEqual([row["id"] for row in history], checkpoint["source_message_ids"])
+        self.assertEqual(engine_module.uncertain_attempts(records.values())[0],
+                         ["open-call-1", "open-result-1", "open-call-5", "open-result-5"])
+
+    def test_selective_recall_pairs_parallel_results_once(self):
+        records = [
+            {"role": "assistant", "message_uid": "group", "tool_calls": [{"id": x} for x in ("a", "b", "c")]},
+            {"role": "tool", "message_uid": "first", "tool_call_id": "a", "effect_disposition": "unknown"},
+            {"role": "tool", "message_uid": "second", "tool_call_id": "b", "effect_disposition": "none"},
+            {"role": "tool", "message_uid": "third", "tool_call_id": "c", "effect_disposition": "partial"}]
+        ids, details = engine_module.uncertain_attempts(records)
+        self.assertEqual(ids, ["group", "first", "third"])
+        self.assertEqual(details["uncertain_result_ids"], ["first", "third"])
 
     def test_long_opening_exchange_is_summarized_with_its_request_kept_exactly(self):
         messages = self.tool_heavy_opening()

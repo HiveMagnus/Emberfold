@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## Hermes Plugin 0.4.0
+
+- Use `emberfold_recall` with `uncertain_effects: true` to locate marked tool
+  attempts after compaction. Oversized selections return source IDs for
+  narrower reads. Historical evidence grants no permission to replay a write.
+- Keep supported completion evidence when a proposed link is unsupported.
+  Check the named task on each closure link, even when several receipts are cited.
+- Restore a missing trace code from an unambiguous cited result when space
+  permits. Preserve trace codes during consolidation.
+- Distinguish output cutoffs, malformed responses and evidence failures in
+  content-free diagnostics. Use a shorter repair prompt after a cutoff within
+  the existing budget and retry limit.
+- Existing checkpoints need no migration. The core dependency remains 0.11.3.
+  Operation enforcement belongs to the separate Hermes recovery plugin.
+
 ## Hermes Plugin 0.3.3 - 2026-12-30
 
 - Hermes checks task-specific closure evidence, keeps related records together
