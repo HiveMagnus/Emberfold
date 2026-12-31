@@ -19,7 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This guide covers Hermes plugin 0.4.0, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
+This guide covers Hermes plugin 0.5.0, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
 Node dependency question during installation. If dependencies were skipped, run
@@ -42,7 +42,8 @@ the default home is not necessarily `profiles/default`.
 
 For a named Hermes profile, use `hermes -p example-agent emberfold setup` and the
 same prefix for subsequent commands. The plugin's `setup --profile general`,
-`creative`, or `reflective` selects a continuity policy, not a Hermes home.
+`creative`, or `reflective` selects a continuity policy. Omitting the option
+keeps the current policy and uses `general` for an unconfigured profile.
 
 ### Readiness and troubleshooting
 
@@ -89,15 +90,16 @@ request summarizes a bounded portion of the older history. Later exchanges
 remain verbatim in either case. If that work leaves the request over the hard
 limit, Emberfold can retry with more history within the same deadline.
 
-If Hermes reports pressure at the input limit, Emberfold first checks whether
-it can make room for a reply without another summary. When the rendered
-request exceeds the safe input budget, it can omit stored plain-text reasoning
+Automatic preflight counts the rendered request, including tool results that
+arrived after Hermes's last estimate. When the request exceeds the safe input
+budget, Emberfold can make room for a reply by omitting stored plain-text reasoning
 from older assistant messages in the active replay. The original rows remain
 in Hermes. The current turn, protected messages, structured reasoning, tool
 calls, results and the existing checkpoint stay intact. This path requires a
 fitting result and more than 5% token savings for the same number of messages.
 It does not run during manual compaction or a rebuild. It defers another
-automatic attempt so the model can respond to the current result.
+automatic attempt so the model can respond to the current result. Automatic
+summary passes that would grow the rendered request leave it unchanged.
 
 When older exchanges cannot free enough, automatic compaction also summarizes finished
 steps of the running turn. A step is one assistant message with its tool results. The
@@ -210,7 +212,8 @@ drop the hints to respect the context limit, preserve progress or reach the
 configured target. Rebuilds derive fresh hints from originals. The Hermes
 adapter reads both the original version 1 handoff and version 2 with hints.
 The core checkpoint schema stays the same. Older plugins cannot open a
-version 2 handoff. Keep a session backup before downgrading.
+version 2 handoff. Check [rollback compatibility](#upgrade-rollback-and-removal)
+before changing versions.
 
 A large pass runs in portions, oldest first. Each portion ends with a complete checkpoint.
 If a later one fails or the time runs short, the pass keeps what it has and the remaining
@@ -294,8 +297,7 @@ exceed the limits. When a session still advertises the old tool schema, a
 single `{"message_ids":["@detail:0123456789ab"]}` resolves a hint printed in
 the active handoff. A real message ID always takes precedence.
 
-To narrow a recovery
-check, use `{"uncertain_effects":true}` alone. The tool searches the validated
+To narrow a recovery check, use `{"uncertain_effects":true}` alone. The tool searches the validated
 checkpoint sources for explicit unknown or partial effects, including recorded
 timeouts and structured completion-unknown errors. A skipped call, a denial,
 a nonzero exit or a mention of a timeout in ordinary output alone does not qualify.
@@ -342,8 +344,9 @@ percentage. Both respect the hard input ceiling after output and safety
 reserves. Use integer percentages with
 `0 < target_percent < trigger_percent <= 100`.
 
-The defaults are 60 and 50 when neither a plugin `trigger_ratio` nor an
-inherited `compression.threshold` is set. Existing ratio configurations retain
+Fresh setup defaults to 60 and 50 when neither a plugin `trigger_ratio` nor an
+explicit `compression.threshold` is set. Hermes's built-in default threshold
+alone does not override these defaults. Existing ratio configurations retain
 their original behavior until a percentage is supplied. Keep any existing
 `trigger_ratio` in place because it remains part of the checkpoint policy.
 The percentage keys take precedence for scheduling and can change without a
@@ -430,14 +433,22 @@ transcripts, or operational inventories belong in the public repository.
 
 ## Upgrade, rollback, and removal
 
-Review the new release, back up private settings, then reinstall the same source
+Version 0.5.0 can open checkpoints written by 0.4.0. A new handoff with
+recall hints uses adapter format 2. **Do not install 0.4.0 over sessions with
+format 2 handoffs.** It cannot read them. It also rejects the new percentage
+settings. To leave Emberfold, switch to the previous Hermes engine using the
+configuration rollback below, or retain a compatible plugin. Never replace
+a live session database with a pre-upgrade backup to change the reader.
+
+Review the new release, back up private settings and transcripts, then reinstall the same source
 with `--force --ref NEW_FULL_COMMIT`. Pinned installs do not track branch tips.
 Review the separate Node dependency consent again: a forced reinstall can remove
 the previous `node_modules`, even for the same pin. Run `setup --check --json` and
 explicitly repair dependencies before any model turn, retaining the existing
 continuity policy as described above. Restart the same gateway and verify a real
-session, compaction, recall, and `status` again. Keep the previous exact plugin
-commit for version rollback. Do not overwrite release tags or package versions.
+session, compaction, recall, and `status` again. Only return to an older plugin
+after verifying it can read all current handoffs and configuration in an
+isolated home. Do not overwrite release tags or package versions.
 
 ```bash
 hermes emberfold rollback --yes

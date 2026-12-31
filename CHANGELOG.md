@@ -1,22 +1,28 @@
 # Changelog
 
-## Unreleased
+## Hermes Plugin 0.5.0
 
-- Hermes can start automatic compaction at 60% of the active source model's
-  context window and aim below 50%. Both percentages are configurable and
-  follow model switches. Existing ratio settings remain supported.
-
-- Hermes can prioritize a large deferred tool transaction over a smaller
-  batch when a checkpoint is nearly full. A slow initial model call stops
-  affecting the time estimate after three more summary calls.
-
-- Hermes can process a large exchange in smaller steps when a nearly full
-  checkpoint blocks compaction. An early portion can use the existing reviewed
-  rewrite, with shorter local item IDs and whole-group omissions if necessary.
-  Original citations and protected relationships remain intact.
-- Hermes can leave blocked tool steps verbatim and compact later steps
-  across successive passes. A restart preserves the ordering of deferred
-  evidence, and slow edits no longer inflate the next summary time estimate.
+- New setups without an explicit threshold start automatic compaction at 60%
+  of the active source window and aim below 50%. Both percentages follow
+  model switches. Existing ratio schedules and continuity profiles survive upgrades.
+- When an automatic request exceeds the safe input budget, Emberfold can
+  omit earlier assistant reasoning from replay while preserving originals,
+  tool evidence, protected messages and the checkpoint. The measured request
+  can trigger recovery even when Hermes has an older estimate.
+- Process large exchanges in smaller portions. Keep complete tool steps in
+  the conversation when their corrections or unresolved work cannot fit,
+  and preserve their order relative to newer evidence across restarts.
+  A slow call ages out of the time estimate after three more summary calls.
+- Make room for evidence with reviewed shortening, shorter local item IDs
+  and whole-group omissions. Avoid publishing an automatic handoff that
+  would grow the request. Strict token counting covers the final rendering.
+- Find omitted observations with bounded keyword hints. Use
+  `emberfold_recall` with `list_details` or a `detail_id` to recover exact
+  sources and related tool transactions. Historical evidence remains unverified.
+- The core remains at 0.11.3. Existing Hermes handoffs are readable.
+  Handoffs with hints use adapter format 2 and require a compatible reader.
+  See the [upgrade and rollback guide](integrations/emberfold-hermes/README.md#upgrade-rollback-and-removal)
+  before changing versions.
 
 ## Hermes Plugin 0.4.0
 

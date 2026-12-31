@@ -34,6 +34,8 @@ async function callback(method, params) {
 const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['prepare', 'rebuild', 'validate', 'count', 'digest']),
     payload: z.unknown(), provider: z.string().default('hermes'), model: z.string().default('configured'),
     structured: z.boolean().default(false),
+    // Give the host a chance to reduce replay before the first summary call.
+    check_replay: z.boolean().default(false),
     focus: z.string().max(2000).default(''),
     /** Reasoning text Hermes replays, by message ID. It affects token counts only, never sources, summaries or digests. */
     reasoning: z.record(z.string(), z.string()).default({}),
@@ -425,7 +427,6 @@ class StepCapacity extends Error {
  */
 async function prepareInPortions(payload, plan, first, adapters, replay, clock, requests) {
     const batches = [];
-    const crowded = nearlyFull(payload);
     const { policy } = plan.request;
     const reserve = plan.reserve;
     let cursor = 0;
@@ -441,7 +442,7 @@ async function prepareInPortions(payload, plan, first, adapters, replay, clock, 
     }
     for (const step of reserve?.steps.slice(cursor) ?? [])
         batches.push({ parts: [step], retry: false });
-    if (batches.length < 2 && !plan.reserve && (!crowded || !plan.parts.every(part => part.every(id => requests.has(id)))))
+    if (batches.length < 2 && !plan.reserve && !plan.parts.some(part => part.every(id => requests.has(id))))
         return prepareContext(first, adapters);
     let window = payload;
     let done;
@@ -455,7 +456,9 @@ async function prepareInPortions(payload, plan, first, adapters, replay, clock, 
                 break;
             clock.more = index < batches.length - 1;
             clock.optional = !!done;
-            clock.canDefer = crowded && portion.every(part => part.every(id => requests.has(id)));
+            // A later portion can run out of space even when the pass started
+            // with room. Protect every separable step, regardless of initial fill.
+            clock.canDefer = portion.some(part => part.every(id => requests.has(id)));
             const next = planned(window, portion);
             replay.choose(next.request, next.chosen);
             const mark = adapters.omitted.length;
@@ -502,11 +505,13 @@ async function prepareInPortions(payload, plan, first, adapters, replay, clock, 
         done.limitations.push(`Kept ${deferred} complete steps verbatim because the summary had no space for their required evidence.`);
     return done;
 }
-async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests, projection, clock, earlier, limits) {
+async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests, projection, clock, earlier, limits, checkReplay) {
     if (payload.dry_run)
         return prepareContext(payload, adapters);
     const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
     const { input_tokens: measured, max_input_tokens: maxInput } = preflight.tokens;
+    if (checkReplay && !preflight.fits)
+        return { ...preflight, replay_overflow: true };
     const threshold = maxInput * payload.policy.trigger_ratio;
     // The core's ratio belongs to the saved policy. Apply source-window scheduling
     // here without changing that policy or turning automatic planning into a manual pass.
@@ -755,8 +760,11 @@ async function main() {
                     }
                     // An omitted correction or open obligation must stay visible with its
                     // evidence even if another item from the same batch fit.
-                    if (clock.canDefer && (!room || room.omitted.some(item => (item.kind === 'open_item' || item.kind === 'correction' || item.epistemic_status === 'unresolved') &&
-                        added.some(update => update.id === item.id))))
+                    const lostWork = room?.omitted.some(item => (item.kind === 'open_item' || item.kind === 'correction' || item.epistemic_status === 'unresolved') &&
+                        added.some(update => update.id === item.id));
+                    // Only the small batches planned for a crowded head should continue
+                    // past a hard failure. Ordinary portions keep the last successful head.
+                    if (clock.canDefer && (lostWork || !room && preparation && nearlyFull(preparation)))
                         throw new StepCapacity(requiredSources(added));
                     return finish(fit(room));
                 }
@@ -795,7 +803,7 @@ async function main() {
     let result;
     switch (request.operation) {
         case 'prepare':
-            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier, request.window);
+            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier, request.window, request.check_replay);
             break;
         case 'rebuild':
             result = await rebuild(PrepareRequestSchema.parse(request.payload), adapters, replay, request.split, requests);

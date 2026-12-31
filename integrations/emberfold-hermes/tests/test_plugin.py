@@ -133,6 +133,61 @@ class EngineTests(unittest.TestCase):
         engine.bind_session_state(self.database, "session-1")
         return engine
 
+    def test_release_switch_forgets_old_output_reserve_and_replay(self):
+        engine = self.percentage_engine()
+        engine.update_model("large", 393216)
+        engine.observe_provider_request(session_id="session-1", request={
+            "tools": [{"name": "example"}], "max_tokens": 130000,
+            "messages": [{"role": "assistant", "content": "", "reasoning_content": "old route"}]})
+        engine.update_model("small", 64000)
+        self.assertEqual(engine.get_status()["window"]["trigger_tokens"], 38400)
+        self.assertFalse(engine.should_compress(38399))
+        snapshot = engine._request_snapshot()
+        self.assertEqual(snapshot["tools"], [{"name": "example"}])
+        self.assertFalse(snapshot.get("reasoning"))
+        self.assertFalse(snapshot.get("max_tokens"))
+        engine.observe_request(session_id="session-1", request={"body": {"tools": []}}, max_tokens=30000)
+        self.assertEqual(engine.get_status()["window"]["max_input_tokens"], 32976)
+
+    def test_release_stale_host_count_still_reduces_oversized_replay(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.context_length = 16000
+        self.llm.fail = True
+        with tokenizer:
+            output = self.engine.compress(messages, current_tokens=13000)
+        self.assertEqual(self.llm.calls, 0)
+        self.assertEqual(self.engine.last_result["method"], "reduced_reasoning_replay")
+        self.assertGreater(self.engine.last_result["tokens_before"], 13952)
+        self.assertLessEqual(self.engine.last_result["tokens"], 13952)
+        self.assertEqual(output[-6:], messages[-6:])
+        self.assertEqual(len(messages), len(output))
+
+    def test_release_refuses_unmeasured_final_render_in_strict_mode(self):
+        messages, tokenizer = self.reasoning_session()
+        self.engine.settings["require_measured_tokens"] = True
+        run = self.engine._run
+        def lose_final_count(operation, payload, **kwargs):
+            if operation == "count":
+                return {"tokens": 1234, "method": "estimate"}
+            return run(operation, payload, **kwargs)
+        with tokenizer, patch.object(self.engine, "_run", lose_final_count):
+            with self.assertRaisesRegex(protocol.EmberfoldError, "TOKENIZER_UNAVAILABLE"):
+                self.engine.compress(messages, force=True)
+        self.assertFalse(self.engine._last_compression_made_progress)
+        self.assertEqual(self.database.active, messages)
+
+    def test_release_automatic_pass_does_not_publish_a_larger_handoff(self):
+        messages = self.initial()
+        self.engine.settings["trigger_ratio"] = 0.1
+        self.engine.context_length = 16000
+        with patch.object(self.engine, "_count_rendered", return_value={"tokens": 13000, "method": "estimate"}):
+            output = self.engine.compress(messages, current_tokens=4000)
+        self.assertIs(output, messages)
+        self.assertFalse(self.engine.last_result["compacted"])
+        self.assertFalse(self.engine._last_compression_made_progress)
+        self.assertFalse(self.engine.should_compress(4000))
+        self.assertIsNone(engine_module.checkpoint_in(self.database.active))
+
     def test_source_window_percentages_follow_model_switches_and_reserve_limits(self):
         engine = self.percentage_engine()
         for model, context, trigger, target in [
@@ -2463,6 +2518,31 @@ class EngineTests(unittest.TestCase):
         self.assertIn("step-result-2", head["source_message_ids"])
         self.assertNotIn("step-result-1", head["source_message_ids"])
 
+    def test_release_keep_unresolved_step_when_checkpoint_fills_mid_pass(self):
+        active = self.structured_turn(steps=40, budget=480, kind="decision")
+        self.at_trigger(active)
+        blocked = []
+        def reply(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            results = [r for r in rows if r["text"].startswith("Result ")]
+            if not blocked and results:
+                row = results[0]
+                blocked.append(row["text"].split(".")[0].split()[1])
+                item = self.addition(kind="open_item", epistemic_status="unresolved",
+                                     source_message_ids=[row["message_id"]], text="Pending confirmation. " * 70)
+            else:
+                item = self.addition(text="Checked.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active)
+        self.assertTrue(blocked)
+        pair = {"step-" + blocked[0], "result-" + blocked[0]}
+        self.assertTrue(pair <= {r.get("message_uid") for r in output})
+        self.assertTrue(pair.isdisjoint(engine_module.checkpoint_in(output)["source_message_ids"]))
+        self.assertNotIn("Omitted 1 open_item", str(self.engine.last_result))
+
     def test_later_capacity_failure_preserves_intervening_parallel_step(self):
         active = self.crowded_exchange(kind="decision")
         # Let the planner select more than two portions.
@@ -3483,6 +3563,35 @@ class OnboardingTests(unittest.TestCase):
         for name in ("register_auxiliary_task", "register_context_engine", "register_hook", "register_cli_command", "register_middleware"):
             setattr(ctx, name, lambda *args, **kwargs: None)
         return config, config_module, scope_module, root, ctx
+
+    def test_release_fresh_setup_distinguishes_hermes_defaults_from_explicit_threshold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, module, _, _, ctx = self.fixture(directory)
+            config["compression"]["threshold"] = 0.5
+            config["model"]["context_length"] = 400000
+            self.assertIsNone(onboarding.preflight(ctx)["window"])
+            raw = module.read_user_config_raw()
+            del raw["compression"]["threshold"]
+            module.read_user_config_raw = lambda: copy.deepcopy(raw)
+            self.assertEqual(onboarding.preflight(ctx)["window"]["trigger_tokens"], 240000)
+            parser = argparse.ArgumentParser()
+            onboarding.configure_parser(parser)
+            onboarding.setup(parser.parse_args(["setup", "--yes"]), ctx)
+            self.assertEqual(onboarding.preflight(ctx)["window"]["target_tokens"], 199999)
+            settings = config["plugins"]["entries"]["emberfold-hermes"]["settings"]
+            self.assertEqual(settings["trigger_ratio"], 0.5)
+            self.assertEqual(settings["trigger_percent"], 60)
+
+    def test_release_upgrading_preserves_legacy_profile_and_schedule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, module, _, _, ctx = self.fixture(directory)
+            config["context"] = {"engine": "emberfold"}
+            config["plugins"] = {"entries": {"emberfold-hermes": {"settings": {"profile": "creative"}}}}
+            parser = argparse.ArgumentParser()
+            onboarding.configure_parser(parser)
+            onboarding.setup(parser.parse_args(["setup", "--yes"]), ctx)
+            self.assertEqual(onboarding.preflight(ctx)["settings"]["profile"], "creative")
+            self.assertIsNone(onboarding.preflight(ctx)["window"])
 
     def test_setup_reports_source_window_and_preserves_explicit_percentages(self):
         with tempfile.TemporaryDirectory() as directory:

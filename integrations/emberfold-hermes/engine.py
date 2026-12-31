@@ -688,10 +688,16 @@ class EmberfoldEngine(ContextEngine):
     def update_model(self, model, context_length, **kwargs):
         if kwargs.get("api_mode") == "codex_app_server":
             raise EmberfoldError("RUNTIME_UNSUPPORTED: backing context belongs to the external runtime")
-        self.model = model
-        self.provider = kwargs.get("provider") or "hermes"
-        self.base_url = kwargs.get("base_url") or ""
-        self.api_mode = kwargs.get("api_mode") or None
+        route = (model, kwargs.get("provider") or "hermes", kwargs.get("base_url") or "", kwargs.get("api_mode") or None)
+        if self.model != "configured" and route != (self.model, self.provider, self.base_url, self.api_mode):
+            # Keep the session prompt and tools available before the next request,
+            # but never apply the previous model's output cap or reasoning policy.
+            with _request_lock:
+                snapshot = _requests.get((str(self.home), self.session_id))
+                if snapshot:
+                    for field in ("max_tokens", "reasoning", "raw"):
+                        snapshot.pop(field, None)
+        self.model, self.provider, self.base_url, self.api_mode = route
         super().update_model(model, int(context_length), **kwargs)
         available = self.context_length - self.settings["output_reserve_tokens"] - self.settings["safety_tokens"]
         self.threshold_tokens = max(1, int(available * self.threshold_percent))
@@ -1227,9 +1233,12 @@ class EmberfoldEngine(ContextEngine):
         rendered = [as_sent(row, reasoning) for row in messages]
         if request["instructions"] and not any(row["role"] == "system" for row in rendered):
             rendered.insert(0, {"role": "system", "content": request["instructions"]})
-        return self._run("count", {"messages": rendered, "tools": request["tools"]})
+        count = self._run("count", {"messages": rendered, "tools": request["tools"]})
+        if self.settings["require_measured_tokens"] and count["method"] != "provider":
+            raise EmberfoldError("TOKENIZER_UNAVAILABLE: rendered request requires a measured count")
+        return count
 
-    def _reduce_replay(self, messages, active, request, reasoning, plan, stored_protections, started):
+    def _reduce_replay(self, messages, active, request, reasoning, limit, stored_protections, started):
         """Free room for a reply without asking a saturated summary to absorb more evidence."""
         # Use only persisted text from earlier turns. Never touch structured reasoning,
         # the current request, the protected ends, tool payloads or checkpoint sources.
@@ -1253,12 +1262,8 @@ class EmberfoldEngine(ContextEngine):
             return None
         # The core validates sources, tools and protections. Compare like-for-like
         # renderings: a core dry run can include protected passages separately.
-        check = self._run("prepare", {**request, "dry_run": True}, reasoning=reasoning, plan=plan)
-        if check["fits"]:
-            return None
         initial = self._count_rendered(messages, request, True)
         before = initial["tokens"]
-        limit = check["tokens"]["max_input_tokens"]
         if before <= limit:
             return None
         output = copy.deepcopy(messages)
@@ -1277,8 +1282,7 @@ class EmberfoldEngine(ContextEngine):
             raise EmberfoldError("CHECKPOINT_HEAD_CHANGED")
         count = self._count_rendered(output, request, True)
         # Hermes requires more than 5% savings for progress with the same row count.
-        if (count["method"] != initial["method"] or count["tokens"] > limit or count["tokens"] >= before * 0.95
-                or self.settings["require_measured_tokens"] and count["method"] != "provider"):
+        if count["method"] != initial["method"] or count["tokens"] > limit or count["tokens"] >= before * 0.95:
             return None
         self._check_publication(previous, previous, [], stored_protections)
         self.last_result = {"compacted": True, "method": "reduced_reasoning_replay", "tokens_before": before,
@@ -1342,13 +1346,18 @@ class EmberfoldEngine(ContextEngine):
                 self._focus_topic = str(focus_topic or "")[:2000]
                 budget = request["budget"]
                 limit = budget["context_tokens"] - budget["output_reserve_tokens"] - budget["safety_tokens"]
-                if (not force and not intent and self._has_store and reasoning
-                        and (bypass_cooldown or type(current_tokens) is not int or current_tokens >= limit)):
-                    reduced = self._reduce_replay(messages, active, request, reasoning, plan, stored_protections, started)
+                # Hermes's estimate may predate the last tool result. Let the worker's
+                # validated preflight decide when to try a smaller replay.
+                probe = not force and not intent and self._has_store and bool(reasoning)
+                handoff = plan.pop("handoff")
+                result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning,
+                                   handoff=handoff, plan={**plan, "check_replay": probe})
+                if result.get("replay_overflow"):
+                    reduced = self._reduce_replay(messages, active, request, reasoning, limit, stored_protections, started)
                     if reduced is not None:
                         outcome = "prepared"
                         return reduced
-                result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning, handoff=plan.pop("handoff"), plan=plan)
+                    result = self._run("prepare", request, reasoning=reasoning, handoff=handoff, plan=plan)
                 candidate = result["candidate_checkpoint"]
                 before, before_method = result.get("tokens_before"), result.get("tokens", {}).get("method")
                 if not candidate:
@@ -1400,6 +1409,17 @@ class EmberfoldEngine(ContextEngine):
                         hints, output, counted = [], bare, measured
                 if counted["tokens"] > result["tokens"]["max_input_tokens"]:
                     raise EmberfoldError("CONTEXT_BUDGET_EXCEEDED: final rendered handoff cannot fit")
+                if not force and not intent and before is not None and counted["tokens"] >= before:
+                    # A small exchange can cost less than its source IDs and summary.
+                    # Don't publish a growing handoff or spend another pass immediately.
+                    initial = self._count_rendered(messages, request, bool(reasoning))
+                    if counted["tokens"] >= initial["tokens"]:
+                        self.last_result = {"compacted": False, "tokens": initial["tokens"], "token_method": initial["method"],
+                                            "limitations": ["The rendered checkpoint would not reduce the request."]}
+                        self.last_error = None
+                        self._defer_retry(current_tokens)
+                        outcome = "unchanged"
+                        return messages
                 self._check_publication(previous, candidate, live, stored_protections)
                 self.last_result = {"compacted": True, "tokens": counted["tokens"], "token_method": counted["method"],
                                     "tokens_before": result.get("tokens_before"),

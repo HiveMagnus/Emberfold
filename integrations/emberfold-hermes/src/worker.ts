@@ -33,6 +33,8 @@ async function callback(method: 'summarize' | 'count' | 'summary_rejected', para
 const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['prepare', 'rebuild', 'validate', 'count', 'digest']),
   payload: z.unknown(), provider: z.string().default('hermes'), model: z.string().default('configured'),
   structured: z.boolean().default(false),
+  // Give the host a chance to reduce replay before the first summary call.
+  check_replay: z.boolean().default(false),
   focus: z.string().max(2000).default(''),
   /** Reasoning text Hermes replays, by message ID. It affects token counts only, never sources, summaries or digests. */
   reasoning: z.record(z.string(), z.string()).default({}),
@@ -431,7 +433,6 @@ type Clock = { optional: boolean; more: boolean; canDefer: boolean; roomFor: (ca
  */
 async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: PrepareRequest, adapters: TrackingAdapters, replay: Replay, clock: Clock, requests: ReadonlyMap<string, string>): Promise<PrepareResult> {
   const batches: { parts: string[][]; retry: boolean }[] = [];
-  const crowded = nearlyFull(payload);
   const { policy } = plan.request;
   const reserve = plan.reserve;
   let cursor = 0;
@@ -446,7 +447,7 @@ async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: Pre
     batches.push({ parts, retry: false });
   }
   for (const step of reserve?.steps.slice(cursor) ?? []) batches.push({ parts: [step], retry: false });
-  if (batches.length < 2 && !plan.reserve && (!crowded || !plan.parts.every(part => part.every(id => requests.has(id)))))
+  if (batches.length < 2 && !plan.reserve && !plan.parts.some(part => part.every(id => requests.has(id))))
     return prepareContext(first, adapters);
   let window = payload;
   let done: PrepareResult | undefined;
@@ -458,7 +459,9 @@ async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: Pre
       if (index && !clock.roomFor(1)) break;
       clock.more = index < batches.length - 1;
       clock.optional = !!done;
-      clock.canDefer = crowded && portion.every(part => part.every(id => requests.has(id)));
+      // A later portion can run out of space even when the pass started
+      // with room. Protect every separable step, regardless of initial fill.
+      clock.canDefer = portion.some(part => part.every(id => requests.has(id)));
       const next = planned(window, portion);
       replay.choose(next.request, next.chosen);
       const mark = adapters.omitted.length;
@@ -500,11 +503,12 @@ async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: Pre
 
 async function prepare(
   payload: z.infer<typeof PrepareRequestSchema>, adapters: TrackingAdapters, receivedSummary: () => boolean,
-  reasoning: Record<string, string>, replay: Replay, groups: Group[], finalPass: boolean, requests: Map<string, string>, projection: Projection, clock: Clock, earlier: ReadonlySet<string>, limits: WindowLimits
+  reasoning: Record<string, string>, replay: Replay, groups: Group[], finalPass: boolean, requests: Map<string, string>, projection: Projection, clock: Clock, earlier: ReadonlySet<string>, limits: WindowLimits, checkReplay: boolean
 ): Promise<unknown> {
   if (payload.dry_run) return prepareContext(payload, adapters);
   const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
   const { input_tokens: measured, max_input_tokens: maxInput } = preflight.tokens;
+  if (checkReplay && !preflight.fits) return { ...preflight, replay_overflow: true };
   const threshold = maxInput * payload.policy.trigger_ratio;
   // The core's ratio belongs to the saved policy. Apply source-window scheduling
   // here without changing that policy or turning automatic planning into a manual pass.
@@ -732,9 +736,13 @@ async function main(): Promise<void> {
         }
         // An omitted correction or open obligation must stay visible with its
         // evidence even if another item from the same batch fit.
-        if (clock.canDefer && (!room || room.omitted.some(item =>
+        const lostWork = room?.omitted.some(item =>
           (item.kind === 'open_item' || item.kind === 'correction' || item.epistemic_status === 'unresolved') &&
-          added.some(update => update.id === item.id)))) throw new StepCapacity(requiredSources(added));
+          added.some(update => update.id === item.id));
+        // Only the small batches planned for a crowded head should continue
+        // past a hard failure. Ordinary portions keep the last successful head.
+        if (clock.canDefer && (lostWork || !room && preparation && nearlyFull(preparation)))
+          throw new StepCapacity(requiredSources(added));
         return finish(fit(room));
       }
       const result = { text: await generate(messages, summaryContract(), input.output_tokens, 'full') };
@@ -764,7 +772,7 @@ async function main(): Promise<void> {
   } };
   let result: unknown;
   switch (request.operation) {
-    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier, request.window); break;
+    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier, request.window, request.check_replay); break;
     case 'rebuild': result = await rebuild(PrepareRequestSchema.parse(request.payload), adapters, replay, request.split, requests); break;
     case 'validate': {
       const payload = ValidationRequestSchema.parse(request.payload);
