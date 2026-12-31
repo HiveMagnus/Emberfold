@@ -95,8 +95,9 @@ turn's request stays word for word, and so do the newest messages within `protec
 If that is still not enough, the recent exchanges are summarized too. One very long turn
 can therefore be compacted as often as it needs.
 
-A turn that already uses tools is compacted to about 82% of the trigger, so it pauses less
-often. Compaction at the start of a turn frees less, as before.
+With the legacy input-budget ratio, a turn that already uses tools aims for about 82% of
+the trigger. Percentage scheduling uses the same explicit target at the start of a turn
+and after tool calls.
 A very long exchange gives up only the steps needed to get there. The messages within
 `protect_last_n` give way only when the turn would otherwise stop: the request no longer
 fits, or Hermes allows no other pass. The newest messages, up to six, stay even then.
@@ -269,12 +270,57 @@ making a read-only check of an unresolved effect. An empty list cannot establish
 success or failure. The tool cannot authorize retries, dispatch external checks
 or constrain other tools.
 
+## Source window percentages
+
+Use these settings to start automatic compaction at 60% of the active source
+model's full context window and aim for strictly less than 50%. Merge them
+into the existing settings, preserving other keys.
+
+```yaml
+plugins:
+  entries:
+    emberfold-hermes:
+      settings:
+        trigger_percent: 60
+        target_percent: 50
+```
+
+| Source window | Start at | Target at most |
+| ---: | ---: | ---: |
+| 128,000 | 76,800 | 63,999 |
+| 393,216 | 235,930 | 196,607 |
+| 400,000 | 240,000 | 199,999 |
+
+Hermes supplies the source window on a model switch or context correction.
+The auxiliary summarizer's window affects only the summary requests. The
+trigger rounds up, and the target is the largest whole count below the target
+percentage. Both respect the hard input ceiling after output and safety
+reserves. Use integer percentages with
+`0 < target_percent < trigger_percent <= 100`.
+
+The defaults are 60 and 50 when neither a plugin `trigger_ratio` nor an
+inherited `compression.threshold` is set. Existing ratio configurations retain
+their original behavior until a percentage is supplied. Keep any existing
+`trigger_ratio` in place because it remains part of the checkpoint policy.
+The percentage keys take precedence for scheduling and can change without a
+checkpoint rebuild.
+
+An automatic pass can make partial progress. After Hermes commits a partial
+checkpoint, the engine can continue below the start threshold until it reaches
+the target. The continuation hint is scoped to the committed checkpoint, window
+size and percentages. It expires on a different head or window. Time limits,
+host pass limits and protected work can stop progress. Use `hermes emberfold
+status --json` to see the configured `window` and the last active
+`runtime.window`. A successful pass reports `target_reached` and the actual
+rendered count in its result. Manual compression remains available below the
+automatic trigger.
+
 ## Configuration and limits
 
 Settings live under `plugins.entries.emberfold-hermes.settings`; setup records
 effective values so changes to built-in compressor settings do not silently
 change an existing Emberfold policy. Available settings include `profile`
-(`general`, `creative`, `reflective`), `trigger_ratio`, `recent_exchanges`,
+(`general`, `creative`, `reflective`), `trigger_percent`, `target_percent`, legacy `trigger_ratio`, `recent_exchanges`,
 `protect_first_n`, `protect_last_n`, summarizer input/output/summary token budgets,
 `output_reserve_tokens`, `safety_tokens`, `timeout_seconds`, `max_passes`,
 `require_measured_tokens`, and `tokenizer_url`.

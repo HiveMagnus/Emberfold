@@ -47,6 +47,8 @@ const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['pre
         last_resort: z.array(z.array(z.string()).min(1)) }).strict()).default([]),
     /** Whether Hermes would refuse another pass in this turn if this one changes nothing. */
     final_pass: z.boolean().default(false),
+    window: z.object({ trigger: z.number().int().positive(), target: z.number().int().nonnegative(),
+        continuing: z.boolean() }).strict().refine(v => v.target < v.trigger).optional(),
     /** Steps the checkpoint covers while their request is still in the conversation. */
     split: z.array(z.object({ request_id: z.string(), request: z.string(), message_ids: z.array(z.string()).min(1),
         earlier: z.array(z.string()).default([]) }).strict()).default([]),
@@ -226,11 +228,11 @@ function wholeExchanges(request) {
  * Chooses what to summarize: older exchanges, then finished steps of the running turn, then recent exchanges. Returns the
  * request itself when the core's own choice applies, and null when too little can be freed to be worth a pass.
  */
-function compactionPlan(request, preflight, reasoning, replay, groups, finalPass, projection, earlier) {
+function compactionPlan(request, preflight, reasoning, replay, groups, finalPass, projection, earlier, limits) {
     const { input_tokens: measured, max_input_tokens: limit } = preflight.tokens;
-    const threshold = limit * request.policy.trigger_ratio;
+    const threshold = limits?.trigger ?? limit * request.policy.trigger_ratio;
     const summarizerInput = request.policy.summarizer_input_tokens;
-    if (request.force ? preflight.fits && measured <= summarizerInput : measured < threshold * (1 - TriggerTolerance))
+    if (request.force ? preflight.fits && measured <= summarizerInput : !limits && measured < threshold * (1 - TriggerTolerance))
         return request;
     // Restore headroom for routine compaction. A manual request that already
     // fits can make progress in one summary batch. A hard overflow must fit first.
@@ -238,7 +240,7 @@ function compactionPlan(request, preflight, reasoning, replay, groups, finalPass
     const oneBatch = request.force && preflight.fits;
     const longTurn = !oneBatch && request.current.some(message => message.role === 'tool');
     const summaryGrowth = Math.max(0, request.policy.summary_max_tokens - (request.checkpoint ? tokenEstimate(request.checkpoint.summary) : 0));
-    const target = oneBatch ? summarizerInput * 0.6 : longTurn ? measured - threshold * LongTurnTarget + summaryGrowth / 2 :
+    const target = oneBatch ? summarizerInput * 0.6 : limits ? measured - limits.target + headroom + summaryGrowth : longTurn ? measured - threshold * LongTurnTarget + summaryGrowth / 2 :
         Math.max(0, measured - (preflight.fits ? threshold : limit)) + headroom + request.policy.summary_max_tokens;
     const bytesPerToken = Buffer.byteLength(canonical([replay(preflight.messages), request.tools])) / measured;
     // Removing an exchange also removes its reasoning from the request. The summarizer
@@ -312,7 +314,7 @@ function compactionPlan(request, preflight, reasoning, replay, groups, finalPass
     }
     if (!parts.length)
         return request;
-    if (preflight.fits && !request.force && size(parts.flat()) < headroom / 2 * bytesPerToken)
+    if (!limits && preflight.fits && !request.force && size(parts.flat()) < headroom / 2 * bytesPerToken)
         return null;
     return planned(request, parts);
 }
@@ -497,13 +499,17 @@ async function prepareInPortions(payload, plan, first, adapters, replay, clock, 
         done.limitations.push(`Kept ${deferred} complete steps verbatim because the summary had no space for their required evidence.`);
     return done;
 }
-async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests, projection, clock, earlier) {
+async function prepare(payload, adapters, receivedSummary, reasoning, replay, groups, finalPass, requests, projection, clock, earlier, limits) {
     if (payload.dry_run)
         return prepareContext(payload, adapters);
     const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
     const { input_tokens: measured, max_input_tokens: maxInput } = preflight.tokens;
     const threshold = maxInput * payload.policy.trigger_ratio;
-    const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection, earlier);
+    // The core's ratio belongs to the saved policy. Apply source-window scheduling
+    // here without changing that policy or turning automatic planning into a manual pass.
+    if (limits && !payload.force && preflight.fits && measured < (limits.continuing ? limits.target + 1 : limits.trigger))
+        return { ...preflight, tokens_before: measured, limitations: [] };
+    const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection, earlier, limits);
     if (!plan)
         return { ...preflight, tokens_before: measured, limitations: ['Too little finished work can be summarized yet; messages were left unchanged.'] };
     const chosen = 'chosen' in plan;
@@ -517,7 +523,7 @@ async function prepare(payload, adapters, receivedSummary, reasoning, replay, gr
                         requests.set(id, group.request);
     }
     // The policy, and so its digest in existing checkpoints, stays as configured.
-    const request = !payload.force && measured < threshold && measured >= threshold * (1 - TriggerTolerance)
+    const request = !payload.force && (limits || measured < threshold && measured >= threshold * (1 - TriggerTolerance))
         ? { ...window, force: true } : window;
     try {
         try {
@@ -530,7 +536,7 @@ async function prepare(payload, adapters, receivedSummary, reasoning, replay, gr
                 throw error;
             requests.clear();
             replay.choose(payload, new Set(wholeExchanges(payload).older.flatMap(exchange => exchange.message_ids)));
-            return { ...await prepareContext(payload, adapters), tokens_before: measured };
+            return { ...await prepareContext(limits ? { ...payload, force: true } : payload, adapters), tokens_before: measured };
         }
     }
     catch (error) {
@@ -786,7 +792,7 @@ async function main() {
     let result;
     switch (request.operation) {
         case 'prepare':
-            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier);
+            result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier, request.window);
             break;
         case 'rebuild':
             result = await rebuild(PrepareRequestSchema.parse(request.payload), adapters, replay, request.split, requests);

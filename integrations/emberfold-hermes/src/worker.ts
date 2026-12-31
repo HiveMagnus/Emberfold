@@ -46,6 +46,8 @@ const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['pre
     last_resort: z.array(z.array(z.string()).min(1)) }).strict()).default([]),
   /** Whether Hermes would refuse another pass in this turn if this one changes nothing. */
   final_pass: z.boolean().default(false),
+  window: z.object({ trigger: z.number().int().positive(), target: z.number().int().nonnegative(),
+    continuing: z.boolean() }).strict().refine(v => v.target < v.trigger).optional(),
   /** Steps the checkpoint covers while their request is still in the conversation. */
   split: z.array(z.object({ request_id: z.string(), request: z.string(), message_ids: z.array(z.string()).min(1),
     earlier: z.array(z.string()).default([]) }).strict()).default([]),
@@ -186,6 +188,7 @@ function nearlyFull(request: PrepareRequest): boolean {
   return !!request.checkpoint && tokenEstimate(request.checkpoint.summary) >= request.policy.summary_max_tokens * 0.95;
 }
 
+type WindowLimits = z.infer<typeof EnvelopeSchema>['window'];
 type Exchange = PrepareRequest['exchanges'][number];
 type Group = z.infer<typeof EnvelopeSchema>['groups'][number];
 type Plan = {
@@ -236,18 +239,18 @@ function wholeExchanges(request: PrepareRequest): { older: Exchange[]; recent: E
  * request itself when the core's own choice applies, and null when too little can be freed to be worth a pass.
  */
 function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reasoning: Record<string, string>,
-  replay: Replay, groups: Group[], finalPass: boolean, projection: Projection, earlier: ReadonlySet<string>): PrepareRequest | Plan | null {
+  replay: Replay, groups: Group[], finalPass: boolean, projection: Projection, earlier: ReadonlySet<string>, limits: WindowLimits): PrepareRequest | Plan | null {
   const { input_tokens: measured, max_input_tokens: limit } = preflight.tokens;
-  const threshold = limit * request.policy.trigger_ratio;
+  const threshold = limits?.trigger ?? limit * request.policy.trigger_ratio;
   const summarizerInput = request.policy.summarizer_input_tokens;
-  if (request.force ? preflight.fits && measured <= summarizerInput : measured < threshold * (1 - TriggerTolerance)) return request;
+  if (request.force ? preflight.fits && measured <= summarizerInput : !limits && measured < threshold * (1 - TriggerTolerance)) return request;
   // Restore headroom for routine compaction. A manual request that already
   // fits can make progress in one summary batch. A hard overflow must fit first.
   const headroom = Math.min(threshold * 0.04, summarizerInput / 4);
   const oneBatch = request.force && preflight.fits;
   const longTurn = !oneBatch && request.current.some(message => message.role === 'tool');
   const summaryGrowth = Math.max(0, request.policy.summary_max_tokens - (request.checkpoint ? tokenEstimate(request.checkpoint.summary) : 0));
-  const target = oneBatch ? summarizerInput * 0.6 : longTurn ? measured - threshold * LongTurnTarget + summaryGrowth / 2 :
+  const target = oneBatch ? summarizerInput * 0.6 : limits ? measured - limits.target + headroom + summaryGrowth : longTurn ? measured - threshold * LongTurnTarget + summaryGrowth / 2 :
     Math.max(0, measured - (preflight.fits ? threshold : limit)) + headroom + request.policy.summary_max_tokens;
   const bytesPerToken = Buffer.byteLength(canonical([replay(preflight.messages), request.tools])) / measured;
   // Removing an exchange also removes its reasoning from the request. The summarizer
@@ -310,7 +313,7 @@ function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reaso
     if (!preflight.fits || finalPass) for (const group of [...running ? [running] : [], ...partial]) takeSteps(group.last_resort);
   }
   if (!parts.length) return request;
-  if (preflight.fits && !request.force && size(parts.flat()) < headroom / 2 * bytesPerToken) return null;
+  if (!limits && preflight.fits && !request.force && size(parts.flat()) < headroom / 2 * bytesPerToken) return null;
   return planned(request, parts);
 }
 
@@ -491,13 +494,17 @@ async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: Pre
 
 async function prepare(
   payload: z.infer<typeof PrepareRequestSchema>, adapters: Adapters, receivedSummary: () => boolean,
-  reasoning: Record<string, string>, replay: Replay, groups: Group[], finalPass: boolean, requests: Map<string, string>, projection: Projection, clock: Clock, earlier: ReadonlySet<string>
+  reasoning: Record<string, string>, replay: Replay, groups: Group[], finalPass: boolean, requests: Map<string, string>, projection: Projection, clock: Clock, earlier: ReadonlySet<string>, limits: WindowLimits
 ): Promise<unknown> {
   if (payload.dry_run) return prepareContext(payload, adapters);
   const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
   const { input_tokens: measured, max_input_tokens: maxInput } = preflight.tokens;
   const threshold = maxInput * payload.policy.trigger_ratio;
-  const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection, earlier);
+  // The core's ratio belongs to the saved policy. Apply source-window scheduling
+  // here without changing that policy or turning automatic planning into a manual pass.
+  if (limits && !payload.force && preflight.fits && measured < (limits.continuing ? limits.target + 1 : limits.trigger))
+    return { ...preflight, tokens_before: measured, limitations: [] };
+  const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection, earlier, limits);
   if (!plan) return { ...preflight, tokens_before: measured, limitations: ['Too little finished work can be summarized yet; messages were left unchanged.'] };
   const chosen = 'chosen' in plan;
   const window = chosen ? plan.request : plan;
@@ -507,7 +514,7 @@ async function prepare(
       for (const id of [...group.steps, ...group.last_resort].flat()) if (plan.chosen.has(id)) requests.set(id, group.request);
   }
   // The policy, and so its digest in existing checkpoints, stays as configured.
-  const request = !payload.force && measured < threshold && measured >= threshold * (1 - TriggerTolerance)
+  const request = !payload.force && (limits || measured < threshold && measured >= threshold * (1 - TriggerTolerance))
     ? { ...window, force: true } : window;
   try {
     try {
@@ -518,7 +525,7 @@ async function prepare(
       if (request === payload || !(error instanceof Error) || !error.message.startsWith('CONTEXT_BUDGET_EXCEEDED:')) throw error;
       requests.clear();
       replay.choose(payload, new Set(wholeExchanges(payload).older.flatMap(exchange => exchange.message_ids)));
-      return { ...await prepareContext(payload, adapters), tokens_before: measured };
+      return { ...await prepareContext(limits ? { ...payload, force: true } : payload, adapters), tokens_before: measured };
     }
   } catch (error) {
     // The host estimate may predate the latest tool output. Keep the measured size when
@@ -750,7 +757,7 @@ async function main(): Promise<void> {
   } };
   let result: unknown;
   switch (request.operation) {
-    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier); break;
+    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier, request.window); break;
     case 'rebuild': result = await rebuild(PrepareRequestSchema.parse(request.payload), adapters, replay, request.split, requests); break;
     case 'validate': {
       const payload = ValidationRequestSchema.parse(request.payload);

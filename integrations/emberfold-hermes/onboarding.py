@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .engine import (EmberfoldEngine, PLUGIN, TASK, auxiliary_route, canonical, checkpoint_in,
                      data_path, digest, home_path, load_protections, measured_tokens, normalize, private_json,
-                     process_start, read_config, read_time, settings_from)
+                     process_start, read_config, read_time, settings_from, window_limits)
 from .protocol import EmberfoldError, ROOT, node_path
 
 
@@ -72,7 +72,8 @@ def preflight(ctx):
     if route["api_mode"] == "codex_app_server" or config.get("model", {}).get("api_mode") == "codex_app_server":
         errors.append("RUNTIME_UNSUPPORTED: external app-server owns its backing context")
     settings = settings_from(config)
-    return {"version": 1, "installed": True, "configured": config.get("context", {}).get("engine") == "emberfold",
+    source_window = config.get("model", {}).get("context_length")
+    return {"version": 1, "window": window_limits(settings, source_window) if source_window else None, "installed": True, "configured": config.get("context", {}).get("engine") == "emberfold",
             "home": str(home_path()), "node": binary, "route": display_route(route), "settings": settings,
             "previous_engine": config.get("context", {}).get("engine", "compressor"), "errors": errors,
             "memory_provider_unchanged": config.get("memory", {}).get("provider", "builtin")}

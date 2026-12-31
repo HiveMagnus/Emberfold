@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Hermes can start automatic compaction at 60% of the active source model's
+  context window and aim below 50%. Both percentages are configurable and
+  follow model switches. Existing ratio settings remain supported.
+
 - Hermes can prioritize a large deferred tool transaction over a smaller
   batch when a checkpoint is nearly full. A slow initial model call stops
   affecting the time estimate after three more summary calls.

@@ -100,8 +100,9 @@ class EngineTests(unittest.TestCase):
         self.home_patch = patch.object(engine_module, "home_path", return_value=Path("/synthetic-active-home"))
         self.home_patch.start()
         self.home = Path(self.directory.name)
+        # Existing profiles retain the legacy input-budget ratio.
         self.config = {"context": {"engine": "emberfold"}, "plugins": {"entries": {"emberfold-hermes": {"settings": {
-            "output_reserve_tokens": 1024, "summary_max_tokens": 12000}}}}}
+            "trigger_ratio": 0.75, "output_reserve_tokens": 1024, "summary_max_tokens": 12000}}}}}
         self.llm = Summarizer()
         self.engine = plugin.EmberfoldEngine(self.llm, self.config, self.home)
         self.database = Database()
@@ -120,6 +121,127 @@ class EngineTests(unittest.TestCase):
             messages.extend(extra)
         self.database.commit(messages)
         return copy.deepcopy(self.database.active)
+
+    def percentage_engine(self, **overrides):
+        config = copy.deepcopy(self.config)
+        settings = config["plugins"]["entries"]["emberfold-hermes"]["settings"]
+        settings.pop("trigger_ratio")
+        settings.update(overrides)
+        config["model"] = {"context_length": 393216}
+        config["auxiliary"] = {"emberfold_compression": {"context_length": 16000}}
+        engine = plugin.EmberfoldEngine(self.llm, config, self.home)
+        engine.bind_session_state(self.database, "session-1")
+        return engine
+
+    def test_source_window_percentages_follow_model_switches_and_reserve_limits(self):
+        engine = self.percentage_engine()
+        for model, context, trigger, target in [
+                ("large", 393216, 235930, 196607), ("fallback", 128000, 76800, 63999),
+                ("fallback", 32769, 19662, 16384), ("tiny", 4096, 2048, 2047),
+                ("large", 400000, 240000, 199999)]:
+            with self.subTest(model=model, context=context):
+                engine.update_model(model, context)
+                status = engine.get_status()
+                self.assertEqual(status["window"], {"context_tokens": context, "max_input_tokens": context - 2048,
+                                 "trigger_tokens": trigger, "target_tokens": target})
+                self.assertEqual(engine.threshold_tokens, trigger)
+                self.assertFalse(engine.should_compress(trigger - 1))
+                self.assertTrue(engine.should_compress(trigger))
+        engine.observe_provider_request(session_id="session-1", request={"tools": [], "max_tokens": 220000})
+        self.assertTrue(engine.should_compress(178976))
+        self.assertEqual(engine.get_status()["window"]["target_tokens"], 178975)
+
+    def test_percentage_configuration_and_legacy_checkpoint_compatibility(self):
+        self.engine.update_model("old", 100000)
+        self.assertEqual(self.engine.threshold_tokens, int((100000 - 2048) * 0.75))
+        self.adopt(self.engine.compress(self.initial(), force=True))
+        engine = self.percentage_engine(trigger_ratio=0.75, trigger_percent=65, target_percent=45)
+        engine.update_model("new", 100000)
+        engine.on_session_start("session-1")
+        self.assertEqual(engine.get_status()["window"]["trigger_tokens"], 65000)
+        self.assertEqual(engine.get_status()["window"]["target_tokens"], 44999)
+        engine.settings["protect_last_n"] += 1
+        with self.assertRaisesRegex(protocol.EmberfoldError, "POLICY_CHANGED"):
+            engine.on_session_start("session-1")
+        for high, low in [(0, 0), (101, 40), (60, 60), (60, 61), (60, -1), (True, 1), (60, "50"), (60, 0.5)]:
+            with self.subTest(high=high, low=low), self.assertRaisesRegex(protocol.EmberfoldError, "SETTINGS_INVALID"):
+                self.percentage_engine(trigger_percent=high, target_percent=low)
+
+    def test_automatic_window_target_continues_only_from_the_committed_partial_head(self):
+        engine = self.percentage_engine()
+        engine.update_model("source", 100000)
+        messages = turns(count=32)
+        self.database.commit(messages)
+        engine.on_session_start("session-1")
+        def measure(agent, rows, before, after):
+            callback = agent._callback
+            def counted(method, params):
+                if method == "count" and params["scope"] == "request":
+                    return before if len(params["messages"]) >= len(rows) else after
+                return callback(method, params)
+            with patch.object(agent, "_callback", side_effect=counted):
+                return agent.compress(rows, current_tokens=before)
+        self.assertIs(measure(engine, messages, 59999, 55000), messages)
+        self.assertEqual(self.llm.calls, 0)
+        first = measure(engine, messages, 60000, 55000)
+        self.assertFalse(engine.last_result["target_reached"])
+        self.assertTrue(engine_module.checkpoint_in(first))
+        # An uncommitted candidate cannot lower the threshold.
+        engine.on_session_start("session-1")
+        self.assertFalse(engine.should_compress(55000))
+        self.database.commit(first)
+        # A compaction in a different session can replace the profile-wide receipt.
+        engine_module.private_json(engine_module.data_path(self.engine.home) / "last-compaction.json", {"outcome": "unchanged"})
+        restarted = engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.update_model("source", 100000)
+        restarted.on_session_start("session-1")
+        self.assertTrue(restarted.should_compress(50000))
+        self.assertFalse(restarted.should_compress(49999))
+        self.assertEqual(restarted.threshold_tokens, 50000)
+        restarted.update_model("wider", 200000)
+        self.assertFalse(restarted.should_compress(110000))
+        restarted.update_model("source", 100000)
+        second = measure(restarted, first, 55000, 49000)
+        self.assertTrue(restarted.last_result["target_reached"])
+        self.database.commit(second)
+        restarted.on_session_start("session-1")
+        self.assertFalse(restarted.should_compress(55000))
+        self.assertTrue(restarted.should_compress(60000))
+
+    def test_real_planner_uses_the_active_window_to_reach_the_lower_target(self):
+        engine = self.percentage_engine()
+        messages = turns(count=80)
+        self.database.commit(messages)
+        engine.on_session_start("session-1")
+        engine.update_model("wide", 128000)
+        self.assertIs(engine.compress(messages), messages)
+        self.assertEqual(self.llm.calls, 0)
+        engine.update_model("fallback", 60000)
+        self.llm.items_per_call = 2
+        result = engine.compress(messages)
+        self.assertGreaterEqual(engine.last_result["tokens_before"], 36000)
+        self.assertLess(engine.last_result["tokens"], 30000)
+        self.assertTrue(engine.last_result["target_reached"])
+        self.assertEqual(result[-4:], messages[-4:])
+        self.database.commit(result)
+        engine.on_session_start("session-1")
+        self.assertEqual(engine.threshold_tokens, 36000)
+        self.assertFalse(engine.should_compress(30000))
+
+    def test_source_window_trigger_ignores_the_auxiliary_model_and_cannot_override_protection(self):
+        engine = self.percentage_engine(trigger_percent=60, target_percent=50)
+        self.assertEqual(engine.get_status()["window"]["context_tokens"], 393216)
+        engine.update_model("small", 32000)
+        # All messages are part of a single, still-active request.
+        messages = [{"role": "user", "content": "Keep this text. " * 3900, "message_uid": "kept"}]
+        self.database.commit(messages)
+        engine.on_session_start("session-1")
+        self.assertIs(engine.compress(messages, current_tokens=21500), messages)
+        self.assertFalse(engine._last_compression_made_progress)
+        self.assertFalse(engine.should_compress(21500))
+        self.assertTrue(engine.should_compress(32000 - 2048))
+        self.assertIsNone(engine_module.checkpoint_in(self.database.active))
 
     def test_candidate_does_not_publish_before_host_commit(self):
         messages = self.initial()
@@ -3080,6 +3202,21 @@ class OnboardingTests(unittest.TestCase):
         for name in ("register_auxiliary_task", "register_context_engine", "register_hook", "register_cli_command", "register_middleware"):
             setattr(ctx, name, lambda *args, **kwargs: None)
         return config, config_module, scope_module, root, ctx
+
+    def test_setup_reports_source_window_and_preserves_explicit_percentages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, _, _, _, ctx = self.fixture(directory)
+            config["model"]["context_length"] = 400000
+            config["auxiliary"] = {"compression": {"context_length": 32000}}
+            config["plugins"] = {"entries": {"emberfold-hermes": {"settings": {
+                "trigger_percent": 60, "target_percent": 50}}}}
+            check = onboarding.preflight(ctx)
+            self.assertEqual(check["window"]["trigger_tokens"], 240000)
+            self.assertEqual(check["window"]["target_tokens"], 199999)
+            self.assertEqual(check["route"]["context_length"], 32000)
+            args = types.SimpleNamespace(check=False, install_deps=False, json=True, profile="general", restart=False, yes=True)
+            onboarding.setup(args, ctx)
+            self.assertEqual(onboarding.preflight(ctx)["window"], check["window"])
 
     def test_setup_repeat_and_scoped_rollback_preserve_unrelated_credentials(self):
         with tempfile.TemporaryDirectory() as directory:

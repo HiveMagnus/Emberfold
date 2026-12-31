@@ -98,7 +98,7 @@ def private_json(path, value):
 
 def settings_from(config):
     settings = config.get("plugins", {}).get("entries", {}).get(PLUGIN, {}).get("settings", {})
-    allowed = {"profile", "trigger_ratio", "recent_exchanges", "protect_first_n", "protect_last_n", "summary_max_tokens",
+    allowed = {"profile", "trigger_percent", "target_percent", "trigger_ratio", "recent_exchanges", "protect_first_n", "protect_last_n", "summary_max_tokens",
                "summarizer_input_tokens", "summarizer_output_tokens", "max_passes", "output_reserve_tokens", "safety_tokens",
                "timeout_seconds", "require_measured_tokens", "tokenizer_url"}
     if not isinstance(settings, dict) or set(settings) - allowed:
@@ -110,6 +110,14 @@ def settings_from(config):
               "max_passes": 32, "output_reserve_tokens": config.get("agent", {}).get("max_tokens") or 8192,
               "safety_tokens": 1024, "timeout_seconds": 240, "require_measured_tokens": False,
               **settings}
+    # Existing explicit ratio policies keep their input-budget semantics until
+    # the operator opts in. New percentages are relative to the source window.
+    if ("trigger_percent" in settings or "target_percent" in settings or
+            ("trigger_ratio" not in settings and "threshold" not in compression)):
+        trigger = result.setdefault("trigger_percent", 60)
+        target = result.setdefault("target_percent", 50)
+        if type(trigger) is not int or type(target) is not int or not 0 < target < trigger <= 100:
+            raise EmberfoldError("SETTINGS_INVALID: expected integer percentages 0 < target_percent < trigger_percent <= 100")
     if result["profile"] not in {"general", "creative", "reflective"} or not 0.1 <= result["trigger_ratio"] <= 1:
         raise EmberfoldError("SETTINGS_INVALID")
     for key in set(result) - {"profile", "trigger_ratio", "require_measured_tokens", "tokenizer_url"}:
@@ -122,6 +130,24 @@ def settings_from(config):
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise EmberfoldError("TOKENIZER_URL_INVALID: use an administrator-selected HTTP origin without embedded credentials")
     return result
+
+
+def checkpoint_settings_digest(settings):
+    # The percentages schedule passes independently of the evidence policy.
+    # Preserve every field in the original adapter policy digest.
+    return digest({k: v for k, v in settings.items() if k not in {"trigger_percent", "target_percent"}})
+
+
+def window_limits(settings, context, output_reserve=None):
+    if "trigger_percent" not in settings:
+        return None
+    if type(context) is not int or context <= 0:
+        raise EmberfoldError("SETTINGS_INVALID: the source context length must be positive")
+    limit = max(0, context - (output_reserve or settings["output_reserve_tokens"]) - settings["safety_tokens"])
+    trigger = max(1, min(limit, (context * settings["trigger_percent"] + 99) // 100))
+    # The target is a strict upper bound. Even an exact 50% needs one more token freed.
+    target = min(trigger - 1, (context * settings["target_percent"] - 1) // 100)
+    return {"context_tokens": context, "max_input_tokens": limit, "trigger_tokens": trigger, "target_tokens": target}
 
 
 def auxiliary_route(config):
@@ -440,8 +466,9 @@ class EmberfoldEngine(ContextEngine):
         self.threshold_percent = self.settings["trigger_ratio"]
         self.protect_first_n = self.settings["protect_first_n"]
         self.protect_last_n = self.settings["protect_last_n"]
-        self.context_length = 16000
+        self.context_length = int(self.config.get("model", {}).get("context_length") or 16000)
         self.threshold_tokens = int(self.context_length * self.threshold_percent)
+        self._target_hint = self._active_head = None
         self.last_prompt_tokens = self.last_completion_tokens = self.last_total_tokens = self.compression_count = 0
         # Hermes allows a few automatic passes per turn. It gives them back only after a pass that reports progress here.
         self._last_compression_made_progress = False
@@ -460,6 +487,46 @@ class EmberfoldEngine(ContextEngine):
         self.last_error = None
         self._token_limitations = set()
         self._lock = threading.RLock()
+        self._apply_window()
+
+    def _apply_window(self):
+        if "trigger_percent" not in self.settings:
+            return None
+        with _request_lock:
+            output = _requests.get((str(self.home), self.session_id), {}).get("max_tokens")
+        limits = window_limits(self.settings, self.context_length, output)
+        # Hermes also consults threshold_tokens directly between preflight passes.
+        self.threshold_tokens = (limits["target_tokens"] + 1 if self._continuing(self._active_head)
+                                 else limits["trigger_tokens"])
+        self.threshold_percent = self.threshold_tokens / self.context_length
+        self.summary_target_ratio = limits["target_tokens"] / self.threshold_tokens
+        return limits
+
+    def _goal(self, head):
+        if not head or "trigger_percent" not in self.settings:
+            return None
+        return digest([head, self.context_length, self.settings["trigger_percent"], self.settings["target_percent"]])
+
+    def _continuing(self, head):
+        return bool(self._target_hint and self._target_hint == self._goal(head))
+
+    def _read_target_hint(self, head_path):
+        # A prepared checkpoint is only a scheduling hint once the store
+        # independently confirms its digest. The prior head remains usable
+        # if Hermes does not commit the new candidate.
+        for path in (head_path, self._target_path()):
+            try:
+                record = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and record.get("checkpoint_sha256") == self._active_head:
+                hint = record.get("target_hint")
+                if isinstance(hint, str) and re.fullmatch(r"[0-9a-f]{64}", hint):
+                    return hint
+        return None
+
+    def _target_path(self):
+        return data_path(self.home) / (digest(self.namespace) + ".target.json")
 
     def clone_for_agent(self):
         return EmberfoldEngine(self.llm, self.config, self.home)
@@ -467,11 +534,13 @@ class EmberfoldEngine(ContextEngine):
     def bind_session_state(self, session_db=None, session_id=None, *, persistence=None):
         with self._lock:
             if self.session_id != session_id:
+                self._target_hint = self._active_head = None
                 self.namespace = None
                 self._retry_above = self._unchanged_passes = 0
             self.database = session_db
             self.persistence = persistence
             self.session_id = session_id
+            self._apply_window()
 
     @property
     def _has_store(self):
@@ -493,6 +562,7 @@ class EmberfoldEngine(ContextEngine):
         super().update_model(model, int(context_length), **kwargs)
         available = self.context_length - self.settings["output_reserve_tokens"] - self.settings["safety_tokens"]
         self.threshold_tokens = max(1, int(available * self.threshold_percent))
+        self._apply_window()
         self.last_prompt_tokens = self.last_completion_tokens = self.last_total_tokens = 0
         self.awaiting_real_usage_after_compression = self._verify_compaction_cleared_threshold = False
         self._retry_above = self._unchanged_passes = 0
@@ -510,11 +580,15 @@ class EmberfoldEngine(ContextEngine):
     def should_compress(self, prompt_tokens=None):
         tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
         # After an unchanged pass, wait for the request to grow. Asking again at once would only use up Hermes's passes.
-        return tokens >= max(self.threshold_tokens, self._retry_above)
+        limits = self._apply_window()
+        retry = min(self._retry_above, limits["max_input_tokens"]) if limits else self._retry_above
+        return tokens >= max(self.threshold_tokens, retry)
 
     def _defer_retry(self, current_tokens):
         if type(current_tokens) is int and self.threshold_tokens <= current_tokens:
-            limit = self.context_length - self.settings["output_reserve_tokens"] - self.settings["safety_tokens"]
+            limits = self._apply_window()
+            limit = (limits["max_input_tokens"] if limits else
+                     self.context_length - self.settings["output_reserve_tokens"] - self.settings["safety_tokens"])
             # Hermes allows three passes per turn by default. Spread them over the room between the trigger and the limit.
             room = max(0, limit - self.threshold_tokens)
             self._retry_above = min(current_tokens + room * 2 ** self._unchanged_passes // 4, max(limit, self.threshold_tokens))
@@ -583,16 +657,21 @@ class EmberfoldEngine(ContextEngine):
             handoff = handoff_in(active)
             checkpoint = handoff["checkpoint"] if handoff else None
             self.namespace = self._namespace(checkpoint)
+            self._active_head = self._target_hint = None
             if checkpoint:
                 sources = self._covered_sources(checkpoint, active)
                 self._run("validate", {"checkpoint": checkpoint, "history": sources, "namespace": self.namespace})
-                if handoff["adapter_policy_sha256"] != digest(self.settings):
+                if handoff["adapter_policy_sha256"] != checkpoint_settings_digest(self.settings):
                     raise EmberfoldError("POLICY_CHANGED: rebuild explicitly from originals")
                 self._verify_policy(checkpoint, self._policy())
-                private_json(data_path(self.home) / (digest(self.namespace) + ".head.json"), {
+                self._active_head = checkpoint["checkpoint_sha256"]
+                head_path = data_path(self.home) / (digest(self.namespace) + ".head.json")
+                if "trigger_percent" in self.settings:
+                    self._target_hint = self._read_target_hint(head_path)
+                private_json(head_path, {
                     "version": 1, "namespace": self.namespace, "checkpoint_id": checkpoint["id"],
                     "generation": checkpoint["generation"], "checkpoint_sha256": checkpoint["checkpoint_sha256"],
-                    "session_id": session_id,
+                    "session_id": session_id, "target_hint": self._target_hint,
                 })
                 intent_path = data_path(self.home) / (digest(self.namespace) + ".rebuild.json")
                 if intent_path.exists() and handoff["rebuild_from"]:
@@ -605,17 +684,20 @@ class EmberfoldEngine(ContextEngine):
         private_json(data_path(self.home) / "runtime.json", {"version": 1, "pid": os.getpid(),
             "process_start": process_start(os.getpid()), "observed_at": time.time(), "engine": self.name,
             "session_id_sha256": digest(self.session_id), "checkpoint_id": checkpoint and checkpoint["id"],
-            "last_result": self.last_result, "last_error": self.last_error})
+            "last_result": self.last_result, "last_error": self.last_error,
+            "window": self._apply_window(), "continuing_to_target": self._continuing(self._active_head)})
 
     def on_session_end(self, session_id, messages):
         return None
 
     def on_session_reset(self):
         super().on_session_reset()
+        self._active_head = self._target_hint = None
         self.awaiting_real_usage_after_compression = self._verify_compaction_cleared_threshold = False
         self._last_compression_made_progress = False
         self._retry_above = self._unchanged_passes = 0
         self.session_id = self.namespace = self.conversation_id = None
+        self._apply_window()
         self.last_result = self.last_error = None
 
     def _covered_history(self, checkpoint, messages):
@@ -795,6 +877,8 @@ class EmberfoldEngine(ContextEngine):
             return
         elapsed = round((time.monotonic() - started) * 1000)
         try:
+            if outcome == "prepared" and self._prepared_goal:
+                private_json(self._target_path(), self._prepared_goal)
             private_json(data_path(self.home) / "last-compaction.json", {
                 "version": 1, "session_id_sha256": digest(self.session_id), "observed_at": time.time(),
                 "outcome": outcome, "error": self.last_error, "latency_ms": elapsed,
@@ -883,7 +967,7 @@ class EmberfoldEngine(ContextEngine):
                 if tail and saved[-len(tail):] == tail:
                     raise EmberfoldError("CHECKPOINT_OMITTED")
             raise EmberfoldError("CHECKPOINT_HEAD_CHANGED: reload the current conversation")
-        if handoff and not rebuild and handoff["adapter_policy_sha256"] != digest(self.settings):
+        if handoff and not rebuild and handoff["adapter_policy_sha256"] != checkpoint_settings_digest(self.settings):
             raise EmberfoldError("POLICY_CHANGED: rebuild explicitly from originals")
         live = [message for message in messages if message["role"] != "system" and
                 not (message.get("_compressed_summary") and str(message.get("content", "")).startswith(WARNING + MARKER))]
@@ -984,7 +1068,12 @@ class EmberfoldEngine(ContextEngine):
             sent = as_sent(message, False)
             if isinstance(sent["content"], (str, type(None))) and sent != {k: v for k, v in source.items() if k != "id"}:
                 projection[source["id"]] = sent
-        return request, live, tools, pending, reasoning, {"groups": partial, "split": split, "handoff": sent_record,
+        limits = window_limits(self.settings, self.context_length, output_reserve)
+        schedule = {}
+        if limits:
+            schedule["window"] = {"trigger": limits["trigger_tokens"], "target": limits["target_tokens"],
+                                  "continuing": self._continuing(checkpoint and checkpoint["checkpoint_sha256"])}
+        return request, live, tools, pending, reasoning, {**schedule, "groups": partial, "split": split, "handoff": sent_record,
                                                         "structured": callable(getattr(self.llm, "complete_structured", None)),
                                                         "projection": projection, "final_pass": self._unchanged_passes >= 2}
 
@@ -993,6 +1082,7 @@ class EmberfoldEngine(ContextEngine):
             started = time.monotonic()
             token = _deadline.set(started + self.settings["timeout_seconds"])
             self._tokenizer_calls = 0
+            self._prepared_goal = {}
             self._summary_usage = {"calls": 0}
             self._summary_seconds = 0.0
             self._token_limitations = set()
@@ -1055,7 +1145,7 @@ class EmberfoldEngine(ContextEngine):
                         message_id(message) for message in live if message_id(message) in retained}:
                     raise EmberfoldError("SOURCE_COVERAGE_LOST: the new checkpoint would drop earlier sources")
                 record = WARNING + MARKER + canonical({"version": 1, "checkpoint": candidate,
-                         "adapter_policy_sha256": digest(self.settings), "rebuild_from": before_head if intent else None})
+                         "adapter_policy_sha256": checkpoint_settings_digest(self.settings), "rebuild_from": before_head if intent else None})
                 # One message: Hermes joins adjacent assistant messages when it loads a session.
                 handoff = {"role": "assistant", "content": "\n".join(filter(None, [record, passages(candidate).strip()])),
                            "_compressed_summary": True, "_compressed_summary_has_user_turn": True}
@@ -1083,6 +1173,12 @@ class EmberfoldEngine(ContextEngine):
                                     "latency_ms": round((time.monotonic() - started) * 1000), "summarizer_usage": self._summary_usage,
                                     "limitations": sorted(self._token_limitations | set(result["limitations"])),
                                     "provider": candidate["provider"], "model": candidate["model"]}
+                if limits := window_limits(self.settings, self.context_length, request["budget"]["output_reserve_tokens"]):
+                    reached = counted["tokens"] <= limits["target_tokens"]
+                    self.last_result.update(window=limits, target_reached=reached)
+                    if not force and not intent and not reached and before is not None and counted["tokens"] < before:
+                        sha = candidate["checkpoint_sha256"]
+                        self._prepared_goal = {"checkpoint_sha256": sha, "target_hint": self._goal(sha)}
                 self.last_error = None
                 self.compression_count += 1
                 self._last_compression_made_progress = True
@@ -1120,7 +1216,9 @@ class EmberfoldEngine(ContextEngine):
                 self._record_attempt(outcome, started)
 
     def get_status(self):
-        return {**super().get_status(), "engine": self.name, "last_result": self.last_result, "last_error": self.last_error,
+        limits = self._apply_window()
+        return {**super().get_status(), "window": limits,
+                "continuing_to_target": self._continuing(self._active_head), "engine": self.name, "last_result": self.last_result, "last_error": self.last_error,
                 "profile": self.settings["profile"], "source_recovery": "retained-originals-only",
                 "compaction_time": read_time(self.home)["sessions"].get(digest(self.session_id)) if self.session_id else None}
 
