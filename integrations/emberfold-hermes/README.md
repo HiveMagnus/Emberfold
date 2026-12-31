@@ -249,7 +249,8 @@ and review consume time from the same deadline.
 
 The worker normally saves the one reviewed rewrite for the final portion.
 If an earlier portion would fail or omit every addition, it can use that
-rewrite instead. The worker can also shorten checkpoint-local item IDs
+rewrite instead. It skips the rewrite while enough settled records can leave.
+The worker can also shorten checkpoint-local item IDs
 without rewriting prose. It reserves all previous and incoming IDs, remaps
 dependent links, and preserves original message IDs. A proposed edit cannot remove the explicit prohibition that
 protects a record from omission. All calls share the operation deadline.

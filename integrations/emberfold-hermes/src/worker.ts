@@ -185,10 +185,12 @@ const LongTurnTarget = 0.82;
 const WholeExchangeSlack = 0.017;
 /** What one more source ID costs in the checkpoint, in bytes of ordinary text. */
 const SourceIdBytes = 80;
+/** Whether enough of a summary is settled that those records can give way, without rewording others to save space. */
+const canGiveWay = (summary: Summary, budget: number): boolean => settledSize(summary) >= budget * 0.25;
 /** A nearly full checkpoint may only have room for a single new fact after review, unless enough of it is settled and can give way. */
 function nearlyFull({ checkpoint, policy }: PrepareRequest): boolean {
   return !!checkpoint && tokenEstimate(checkpoint.summary) >= policy.summary_max_tokens * 0.95 &&
-    settledSize(checkpoint.summary) < policy.summary_max_tokens * 0.25;
+    !canGiveWay(checkpoint.summary, policy.summary_max_tokens);
 }
 
 type WindowLimits = z.infer<typeof EnvelopeSchema>['window'];
@@ -723,8 +725,9 @@ async function main(): Promise<void> {
         if (items.length <= 64 && !retainsAddition(room, added))
           room = compactLabels(batch.previous, added, seenSources, summaryBudget, room, undefined, asked);
         // Reserve the single review for the last portion unless an earlier one
-        // would fail or omit every new item.
-        if (!triedConsolidation && items.length <= 64 && (!clock.more || !retainsAddition(room, added)) && clock.roomFor(2)) {
+        // would fail or omit every new item. The rewrite and its review can take
+        // longer than all the summaries, so skip them while settled records can leave.
+        if (!triedConsolidation && !(room && canGiveWay(batch.previous, summaryBudget)) && items.length <= 64 && (!clock.more || !retainsAddition(room, added)) && clock.roomFor(2)) {
           triedConsolidation = true;
           try {
             const edits = await boundedCall(editInstructions, consolidation(batch.previous, added, summaryBudget),

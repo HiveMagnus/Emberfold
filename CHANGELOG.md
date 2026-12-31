@@ -3,7 +3,7 @@
 ## Hermes Plugin 0.5.1
 
 - A full summary can take in new work again. Settled decisions and canon from earlier passes used to stay for good, so a long session could fill its summary with them. Later steps then stayed in the conversation word for word, and each pass took minutes to free little. Now the oldest settled records leave when a new rule, decision, correction or open task needs the space, and those that cite the user leave last. Prohibitions stay. An observation never displaces a decision. The originals stay recallable, with a recall hint.
-- A pass on a full summary reads portions of the usual size when enough of the summary is settled, instead of many small ones.
+- A pass on a full summary reads portions of the usual size when enough of the summary is settled, instead of many small ones, and skips the slow rewrite of older records.
 - A pass that frees too little to approach the target no longer starts another one after the next tool result. Emberfold waits for the request to grow.
 - The summary limit, the settings and the checkpoint and handoff formats are unchanged. Version 0.5.0 can read sessions compacted by 0.5.1.
 

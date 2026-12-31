@@ -1721,11 +1721,12 @@ class EngineTests(unittest.TestCase):
         filler = " It was checked and recorded." * 6
         active = self.saturated(*[{"id": f"d{i}", "kind": "decision", "text": f"Batch {i} rendered." + filler} for i in range(5)])
         def reply(**kw):
-            if "items" not in kw["json_schema"]["properties"]:
-                return self.structured_reply({"edits": [{"id": "nothing", "text": "x"}]})
+            # Records that can leave make the slow rewrite and review unnecessary.
+            self.assertIn("items", kw["json_schema"]["properties"])
             return self.structured_reply({"items": [self.addition(text="A routine check passed." + filler * 2)]})
         self.llm.complete_structured = reply
         output = self.engine.compress(active)
+        self.assertNotIn("consolidation_calls", self.engine.last_result["summarizer_usage"])
         self.assertEqual([row["id"] for row in engine_module.checkpoint_in(output)["summary"]["items"]], [f"d{i}" for i in range(5)])
 
     def test_a_weak_pass_waits_for_growth_and_a_strong_one_continues(self):
