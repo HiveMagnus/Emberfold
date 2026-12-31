@@ -921,8 +921,13 @@ class EmberfoldEngine(ContextEngine):
             rest = [message for message in group if message["id"] not in covered_ids and message["id"] not in current_ids]
             kept = next((message for message in group if message["id"] not in covered_ids), None)
             if summarized and kept and kept["role"] == "user":
+                # A full checkpoint may have left earlier tool steps verbatim. Grouping
+                # covered rows first must not make those steps look like new evidence.
+                last = positions.get(summarized[-1]["id"], len(positions))
+                earlier = [row["id"] for row in group if row["id"] not in covered_ids
+                           and positions.get(row["id"], len(positions)) < last]
                 split.append({"request_id": kept["id"], "request": str(kept["content"] or "")[:STEP_REQUEST_LIMIT],
-                              "message_ids": [message["id"] for message in summarized]})
+                              "message_ids": [message["id"] for message in summarized], "earlier": earlier})
             parts.extend(part for part in (summarized, rest) if part)
         history = [message for part in parts for message in part]
         if len({message["id"] for message in [*history, *current]}) != len(history) + len(current):

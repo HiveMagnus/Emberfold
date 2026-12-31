@@ -6,6 +6,9 @@
   checkpoint blocks compaction. An early portion can use the existing reviewed
   rewrite, with shorter local item IDs and whole-group omissions if necessary.
   Original citations and protected relationships remain intact.
+- Hermes can leave blocked tool steps verbatim and compact later steps
+  across successive passes. A restart preserves the ordering of deferred
+  evidence, and slow edits no longer inflate the next summary time estimate.
 
 ## Hermes Plugin 0.4.0
 

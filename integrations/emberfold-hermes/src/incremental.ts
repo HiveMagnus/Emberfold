@@ -144,6 +144,19 @@ const importance: Record<Item['kind'], number> = {
 const prohibition = /\b(?:must not|never|do not|prohibited|forbidden)\b/iu;
 type Fit = { summary: Summary; omitted: Item[] };
 
+function requiredItem(item: Item): boolean {
+  return item.kind === 'decision' || item.kind === 'canon' || prohibition.test(item.text);
+}
+
+/** Keep the complete steps behind constraints, unfinished work and linked
+ * evidence together. The caller can offer other steps to the summarizer. */
+export function requiredSources(items: Item[]): Set<string> {
+  const linked = new Set(items.flatMap(item => [...item.supersedes, ...item.resolves]));
+  return new Set(items.filter(item => requiredItem(item) || item.kind === 'open_item' ||
+    item.epistemic_status === 'unresolved' || item.kind === 'correction' ||
+    item.supersedes.length || item.resolves.length || linked.has(item.id)).flatMap(item => item.source_message_ids));
+}
+
 /**
  * Leave out whole groups, the least important first and the oldest first within a kind.
  * Linked records leave together so a settled item never looks open again. Recall still
@@ -162,8 +175,7 @@ export function makeRoom(previous: Summary, added: Item[], sources: ReadonlySet<
   const rank = new Map<string, number>();
   for (const item of all) if (!targets.has(item.id)) rank.set(root(item.id), Math.max(rank.get(root(item.id)) ?? 0, importance[item.kind]));
   const groups = [...rank].sort((left, right) => left[1] - right[1]).map(([id]) => id);
-  const required = new Set(all.filter(item => item.kind === 'decision' || item.kind === 'canon' ||
-    prohibition.test(item.text)).map(item => root(item.id)));
+  const required = new Set(all.filter(requiredItem).map(item => root(item.id)));
   const removed = new Set<string>();
   for (const id of required.size ? groups : groups.slice(0, -1)) {
     if (required.has(id)) continue;

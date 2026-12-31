@@ -1,5 +1,5 @@
 import { additions, additionsContract, consolidate, consolidation, editInstructions, editsContract,
-  fits, makeRoom, compactLabels, retainsAddition, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
+  fits, makeRoom, compactLabels, retainsAddition, requiredSources, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { prepareContext, rebuildCheckpoint, checkpointDigest, validateCheckpoint, validateSummary, canonical, sha256, tokenEstimate,
@@ -47,7 +47,8 @@ const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['pre
   /** Whether Hermes would refuse another pass in this turn if this one changes nothing. */
   final_pass: z.boolean().default(false),
   /** Steps the checkpoint covers while their request is still in the conversation. */
-  split: z.array(z.object({ request_id: z.string(), request: z.string(), message_ids: z.array(z.string()).min(1) }).strict()).default([]),
+  split: z.array(z.object({ request_id: z.string(), request: z.string(), message_ids: z.array(z.string()).min(1),
+    earlier: z.array(z.string()).default([]) }).strict()).default([]),
   timeout_ms: z.number().int().min(100).max(600000).default(240000) }).strict();
 const TokensSchema = z.number().int().nonnegative();
 const CountReplySchema = z.union([TokensSchema.nullable(), z.object({ estimate: TokensSchema }).strict()]);
@@ -187,7 +188,11 @@ function nearlyFull(request: PrepareRequest): boolean {
 
 type Exchange = PrepareRequest['exchanges'][number];
 type Group = z.infer<typeof EnvelopeSchema>['groups'][number];
-type Plan = { request: PrepareRequest; chosen: ReadonlySet<string>; parts: string[][] };
+type Plan = {
+  request: PrepareRequest; chosen: ReadonlySet<string>; parts: string[][];
+  /** Previously deferred steps to consider only if newer ones free too little space. */
+  reserve?: { steps: string[][]; size: (ids: string[]) => number; target: number };
+};
 
 /** Offers the core exactly the chosen parts. The core would keep the last `recent_exchanges` of them, which the plan already decided. */
 function planned(request: PrepareRequest, parts: string[][]): Plan {
@@ -231,7 +236,7 @@ function wholeExchanges(request: PrepareRequest): { older: Exchange[]; recent: E
  * request itself when the core's own choice applies, and null when too little can be freed to be worth a pass.
  */
 function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reasoning: Record<string, string>,
-  replay: Replay, groups: Group[], finalPass: boolean, projection: Projection): PrepareRequest | Plan | null {
+  replay: Replay, groups: Group[], finalPass: boolean, projection: Projection, earlier: ReadonlySet<string>): PrepareRequest | Plan | null {
   const { input_tokens: measured, max_input_tokens: limit } = preflight.tokens;
   const threshold = limit * request.policy.trigger_ratio;
   const summarizerInput = request.policy.summarizer_input_tokens;
@@ -269,13 +274,26 @@ function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reaso
     }
   };
   const startSmall = preflight.fits && nearlyFull(request);
+  if (startSmall && !request.force) {
+    // A previous pass can leave older steps in place when their evidence is
+    // too large. Do not spend every successive pass on the same blocked prefix.
+    const steps = older.flatMap(exchange => groupByFirst.get(exchange.message_ids[0]!)?.steps ?? []);
+    const fresh = steps.filter(step => step.every(id => !earlier.has(id)));
+    if (fresh.length < steps.length && size(steps.flat()) >= headroom / 2 * bytesPerToken) {
+      // A selection only frees space if it commits. Keep older steps in
+      // reserve instead of counting blocked portions against the target.
+      const deferred = steps.filter(step => step.some(id => earlier.has(id))).sort((a, b) => size(b) - size(a));
+      const plan = planned(request, steps);
+      return { ...plan, parts: fresh, reserve: { steps: deferred, size, target: missing } };
+    }
+  }
   const takeExchange = (exchange: Exchange, split: boolean): void => {
     if (missing <= 0) return;
     const steps = groupByFirst.get(exchange.message_ids[0]!)?.steps ?? [];
     const whole = size(exchange.message_ids);
     // Keep its request and final answer in the conversation while processing the
-    // oldest large exchange in complete steps. A hard overflow still needs a full pass.
-    if (startSmall && !parts.length && steps.length > 1 && whole > summarizerInput * bytesPerToken)
+    // large exchange in complete steps. A hard overflow still needs a full pass.
+    if (startSmall && steps.length > 1 && whole > summarizerInput * bytesPerToken)
       return takeSteps(steps);
     // Steps let a very long exchange give up only what is needed.
     if (split && steps.length && whole > missing + threshold * WholeExchangeSlack * bytesPerToken && steps.reduce((sum, step) => sum + size(step), 0) >= missing) return takeSteps(steps);
@@ -320,13 +338,15 @@ function portions(request: PrepareRequest, parts: string[][]): string[][][] {
       (calls ?? []).reduce((total, call) => total + 80 + Math.min(320, call.function.arguments.length), 0);
   }, 0) / 3;
   const result: string[][][] = [];
-  // Only the opening portion needs to establish a checkpoint before a later
-  // portion can run out of space. Never split a call from its results.
-  const openingRoom = nearlyFull(request) ? Math.min(room, 1000) : room;
+  // A small opening establishes a checkpoint. Keep later portions bounded too,
+  // so a single blocked step cannot strand a whole window of independent work.
+  const crowded = nearlyFull(request);
+  const openingRoom = crowded ? 1000 : room;
+  const laterRoom = crowded ? Math.min(room, 3000) : room;
   let used = Infinity;
   for (const part of parts) {
     const size = cost(part);
-    if (used + size > (result.length === 1 ? openingRoom : room)) { result.push([]); used = 0; }
+    if (used + size > (result.length === 1 ? openingRoom : laterRoom)) { result.push([]); used = 0; }
     result.at(-1)!.push(part);
     used += size;
   }
@@ -390,54 +410,84 @@ function summaryPrompt(prompt: string, earlier: ReadonlySet<string>, requests: R
     } : {}) });
 }
 
+class StepCapacity extends Error {
+  constructor(readonly sources: ReadonlySet<string>) {
+    super('SUMMARY_CAPACITY: required evidence does not fit');
+  }
+}
+
 /** The time left in this operation. `optional` marks work that a pass can do without, and `more` that portions follow. */
-type Clock = { optional: boolean; more: boolean; roomFor: (calls: number) => boolean };
+type Clock = { optional: boolean; more: boolean; canDefer: boolean; roomFor: (calls: number) => boolean };
 
 /**
  * Summarizes a plan one portion at a time. Each portion yields a complete checkpoint, so when a later one fails or the
  * time runs short, the pass keeps what it has and the remaining messages stay in the conversation.
  */
-async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: PrepareRequest, adapters: Adapters, replay: Replay, clock: Clock): Promise<PrepareResult> {
-  const [opening, ...later] = portions(plan.request, plan.parts);
-  if (!opening || !later.length) return prepareContext(first, adapters);
+async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: PrepareRequest, adapters: Adapters, replay: Replay, clock: Clock, requests: ReadonlyMap<string, string>): Promise<PrepareResult> {
+  const batches = portions(plan.request, plan.parts).map(parts => ({ parts, retry: false }));
+  const crowded = nearlyFull(payload);
+  // Retry a previously deferred step on its own. Do not mix older evidence
+  // with the fresh portion or with steps from unrelated exchanges.
+  for (const step of plan.reserve?.steps ?? []) batches.push({ parts: [step], retry: false });
+  if (batches.length < 2 && !plan.reserve && (!crowded || !plan.parts.every(part => part.every(id => requests.has(id)))))
+    return prepareContext(first, adapters);
   const { policy } = plan.request;
-  let window = planned(payload, opening);
-  const run = (next: Plan, force: boolean): Promise<PrepareResult> => {
-    replay.choose(next.request, next.chosen);
-    return prepareContext({ ...next.request, policy, force }, adapters);
-  };
-  clock.more = true;
-  let done = await run(window, first.force);
-  if (!done.candidate_checkpoint) return done;
-  clock.optional = true;
+  let window = payload;
+  let done: PrepareResult | undefined;
+  let deferred = 0;
+  let freed = 0;
   try {
-    for (const [index, portion] of later.entries()) {
-      if (!clock.roomFor(1)) break;
-      clock.more = index < later.length - 1;
-      const next = planned({ ...window.request, checkpoint: done.candidate_checkpoint }, portion);
-      const result = await run(next, true);
-      if (!result.candidate_checkpoint) break;
-      window = next;
-      done = result;
+    for (const [index, { parts: portion, retry }] of batches.entries()) {
+      if (plan.reserve && (freed >= plan.reserve.target || index >= policy.max_passes)) break;
+      if (index && !clock.roomFor(1)) break;
+      clock.more = index < batches.length - 1;
+      clock.optional = !!done;
+      clock.canDefer = crowded && portion.every(part => part.every(id => requests.has(id)));
+      const next = planned(window, portion);
+      replay.choose(next.request, next.chosen);
+      try {
+        const result = await prepareContext({ ...next.request, policy, force: !!done || first.force }, adapters);
+        if (!result.candidate_checkpoint) {
+          if (!done) return result;
+          break;
+        }
+        window = { ...next.request, checkpoint: result.candidate_checkpoint };
+        done = result;
+        if (plan.reserve) freed += plan.reserve.size(portion.flat());
+      } catch (error) {
+        if (clock.canDefer && error instanceof StepCapacity) {
+          // Only retry independent whole steps, once, with fresh citations. Never
+          // commit a partial transaction or reuse the rejected model response.
+          const rest = retry ? [] : portion.filter(step => !step.some(id => error.sources.has(id)));
+          if (rest.length && rest.length < portion.length && clock.roomFor(1)) {
+            batches.splice(index + 1, 0, { parts: rest, retry: true });
+            deferred += portion.length - rest.length;
+          } else {
+            deferred += portion.length;
+          }
+          continue;
+        }
+        if (!done || error instanceof Error && error.message.startsWith('SUMMARIZER_ROUTE_CHANGED')) throw error;
+        break;
+      }
     }
-  } catch (error) {
-    // A stop by the user ends the worker itself. Any other failure costs only its own portion.
-    if (error instanceof Error && error.message.startsWith('SUMMARIZER_ROUTE_CHANGED')) throw error;
   } finally {
-    clock.optional = clock.more = false;
+    clock.optional = clock.more = clock.canDefer = false;
   }
+  if (!done) throw new Error('SUMMARY_CAPACITY: no safe group can be omitted');
+  if (deferred) done.limitations.push(`Kept ${deferred} complete steps verbatim because the summary had no space for their required evidence.`);
   return done;
 }
 
 async function prepare(
   payload: z.infer<typeof PrepareRequestSchema>, adapters: Adapters, receivedSummary: () => boolean,
-  reasoning: Record<string, string>, replay: Replay, groups: Group[], finalPass: boolean, requests: Map<string, string>, projection: Projection, clock: Clock
+  reasoning: Record<string, string>, replay: Replay, groups: Group[], finalPass: boolean, requests: Map<string, string>, projection: Projection, clock: Clock, earlier: ReadonlySet<string>
 ): Promise<unknown> {
   if (payload.dry_run) return prepareContext(payload, adapters);
   const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
   const { input_tokens: measured, max_input_tokens: maxInput } = preflight.tokens;
   const threshold = maxInput * payload.policy.trigger_ratio;
-  const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection);
+  const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection, earlier);
   if (!plan) return { ...preflight, tokens_before: measured, limitations: ['Too little finished work can be summarized yet; messages were left unchanged.'] };
   const chosen = 'chosen' in plan;
   const window = chosen ? plan.request : plan;
@@ -452,7 +502,7 @@ async function prepare(
   try {
     try {
       // A request over the window must fit after this pass, so it is prepared as a whole.
-      const result = chosen && preflight.fits ? await prepareInPortions(payload, plan, request, adapters, replay, clock) : await prepareContext(request, adapters);
+      const result = chosen && preflight.fits ? await prepareInPortions(payload, plan, request, adapters, replay, clock, requests) : await prepareContext(request, adapters);
       return { ...sealed(result, payload), tokens_before: measured };
     } catch (error) {
       if (request === payload || !(error instanceof Error) || !error.message.startsWith('CONTEXT_BUDGET_EXCEEDED:')) throw error;
@@ -501,9 +551,9 @@ async function main(): Promise<void> {
   let unlinkedSummaryItems = 0;
   let rejection: Rejection | null = null;
   const began = performance.now();
-  let slowest = 0;
-  const clock: Clock = { optional: false, more: false,
-    roomFor: calls => performance.now() - began + calls * slowest * 1.25 < request.timeout_ms * 0.85 };
+  let slowestSummary = 0;
+  const clock: Clock = { optional: false, more: false, canDefer: false,
+    roomFor: calls => performance.now() - began + calls * slowestSummary * 1.25 < request.timeout_ms * 0.85 };
   const preparation = request.operation === 'prepare' || request.operation === 'rebuild'
     ? PrepareRequestSchema.parse(request.payload) : null;
   const summaryBudget = preparation?.policy.summary_max_tokens ?? 4000;
@@ -511,7 +561,10 @@ async function main(): Promise<void> {
   // An opening exchange retained by an earlier checkpoint can be summarized after newer ones.
   const lastCovered = preparation?.history.map(message => seenSources.has(message.id)).lastIndexOf(true) ?? -1;
   const earlier = new Set(preparation?.history.slice(0, Math.max(0, lastCovered)).map(message => message.id).filter(id => !seenSources.has(id)));
-  for (const { request_id } of request.split) earlier.add(request_id);
+  for (const part of request.split) {
+    earlier.add(part.request_id);
+    for (const id of part.earlier) earlier.add(id);
+  }
   const rebuilding = request.operation === 'rebuild';
   // A rebuild reads everything in order, so nothing in it predates its own earlier items.
   if (rebuilding) earlier.clear();
@@ -566,7 +619,9 @@ async function main(): Promise<void> {
     signal.throwIfAborted();
     const started = performance.now();
     const result = SummaryReplySchema.parse(await callback('summarize', { messages, max_tokens: maxTokens, schema, mode, optional: clock.optional || mode !== 'full' && mode !== 'incremental' }));
-    slowest = Math.max(slowest, performance.now() - started);
+    // A rewrite of the whole checkpoint can take much longer than one more
+    // portion. Its elapsed time already counts against the shared deadline.
+    if (mode === 'incremental' || mode === 'full') slowestSummary = Math.max(slowestSummary, performance.now() - started);
     if ('stopped' in result) throw new Error('INVALID_SUMMARY: the summarizer did not finish in time');
     receivedSummary = true;
     if ('invalid_summary' in result) {
@@ -646,7 +701,11 @@ async function main(): Promise<void> {
             if (!rejected) throw error;
           }
         }
-        // A full summary must not end compaction for the rest of the conversation.
+        // An omitted correction or open obligation must stay visible with its
+        // evidence even if another item from the same batch fit.
+        if (clock.canDefer && (!room || room.omitted.some(item =>
+          (item.kind === 'open_item' || item.kind === 'correction' || item.epistemic_status === 'unresolved') &&
+          added.some(update => update.id === item.id)))) throw new StepCapacity(requiredSources(added));
         return finish(fit(room));
       }
       const result = { text: await generate(messages, summaryContract(), input.output_tokens, 'full') };
@@ -676,7 +735,7 @@ async function main(): Promise<void> {
   } };
   let result: unknown;
   switch (request.operation) {
-    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock); break;
+    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier); break;
     case 'rebuild': result = await rebuild(PrepareRequestSchema.parse(request.payload), adapters, replay, request.split, requests); break;
     case 'validate': {
       const payload = ValidationRequestSchema.parse(request.payload);

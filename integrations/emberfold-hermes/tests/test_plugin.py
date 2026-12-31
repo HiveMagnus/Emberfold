@@ -1860,22 +1860,30 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(items[-1]["source_message_ids"], ["user-3"])
         self.assertIn("Omitted 1 observation", " ".join(self.engine.last_result["limitations"]))
 
-    def test_nearly_full_checkpoint_starts_with_complete_steps_of_a_large_finished_exchange(self):
-        active, _ = self.structured_history(440, large=True)
+    def crowded_exchange(self, kind="open_item"):
+        active, _ = self.structured_history(440, large=True, kind=kind)
         steps = self.long_turn(0, 60)
         active[3:3] = steps
         index = next(i for i, m in enumerate(self.database.originals) if m.get("message_uid") == "assistant-3")
         self.database.originals[index:index] = copy.deepcopy(steps)
         self.database.commit(active)
         self.at_trigger(active)
+        return active
+
+    def test_nearly_full_checkpoint_starts_with_complete_steps_of_a_large_finished_exchange(self):
+        active = self.crowded_exchange()
         calls = []
         respond = self.crowded_reply(calls)
         def update(**kw):
             batch = json.loads(kw["input"][0]["text"])
             if not calls:
                 self.assertEqual(batch["continuing_requests"], [active[2]["content"]])
-                self.assertLess(len(batch["excerpts"]), len(steps))
-            return respond(**kw)
+                self.assertLess(len(batch["excerpts"]), 2 * 60)
+            reply = respond(**kw)
+            if calls[-1] == "later":
+                # Every step in this portion contributed to the blocked fact.
+                reply.parsed["items"][0]["source_message_ids"] = [row["message_id"] for row in batch["excerpts"]]
+            return reply
         self.llm.complete_structured = update
         output = self.engine.compress(active)
         head = engine_module.checkpoint_in(output)
@@ -1889,7 +1897,247 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(pair <= kept or pair <= covered)
         self.adopt(output)
         result = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["step-result-0"]}))
-        self.assertEqual(result["messages"][0]["content"], steps[1]["content"])
+        self.assertEqual(result["messages"][0]["content"], active[4]["content"])
+
+    def test_blocked_tool_steps_stay_verbatim_while_later_steps_compact(self):
+        active = self.crowded_exchange()
+        parent = engine_module.checkpoint_in(active)
+        batches = []
+        def update(**kw):
+            batch = json.loads(kw["input"][0]["text"])
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            batches.append(batch["excerpts"])
+            if len(batches) == 1:
+                return self.structured_reply({"items": [self.addition(kind="canon", text="Do not publish. " * 100)]})
+            return self.structured_reply({"items": [self.addition(text="Noted.")]})
+        self.llm.complete_structured = update
+        output = self.engine.compress(active)
+        head = engine_module.checkpoint_in(output)
+        self.assertGreater(len(batches), 1)
+        self.assertEqual(head["parent_id"], parent["id"])
+        self.assertEqual(head["generation"], parent["generation"] + 1)
+        self.assertIn("verbatim", " ".join(self.engine.last_result["limitations"]))
+        covered = set(head["source_message_ids"])
+        self.assertLess(set(parent["source_message_ids"]), covered)
+        self.assertTrue(all(row in output for row in active[2:5]))
+        # The first step is blocked. Only the remaining steps are offered again.
+        self.assertEqual([row["text"] for row in batches[1]], [row["text"] for row in batches[0][2:]])
+        self.assertEqual(batches[1][0]["message_id"], "1")
+        self.assertIn("step-result-1", covered)
+        self.assertIn("assistant-3", {row.get("message_uid") for row in output})
+        self.assertNotIn("step-result-0", covered)
+        self.assertIn(active[3 + len(batches[0])]["message_uid"], covered)
+        self.assertEqual(active[-6:], output[-6:])
+        for row in active:
+            if not row.get("_compressed_summary"):
+                self.assertTrue(row in output or row["message_uid"] in covered)
+        self.adopt(output)
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        self.assertEqual(restarted.handle_tool_call("emberfold_recall", {"message_ids": ["step-result-0"]}),
+                         engine_module.canonical({"error": "RECALL_SCOPE_DENIED"}))
+        request, _, _, _, _, plan = restarted._prepare(output, False)
+        self.assertIn("step-result-0", plan["split"][0]["earlier"])
+        self.assertEqual(request["checkpoint"]["id"], head["id"])
+
+    def test_next_pass_moves_beyond_an_older_blocked_step_after_restart(self):
+        active = self.crowded_exchange(kind="decision")
+        calls = []
+        def update(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            calls.append(rows)
+            blocked = any(row["text"].startswith("Result 0.") for row in rows)
+            item = self.addition(kind="canon", text="Do not retry. " * 100) if blocked else self.addition(text="Checked.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = update
+        first = self.adopt(self.engine.compress(active))
+        prior = engine_module.checkpoint_in(first)
+        self.assertNotIn("step-result-0", prior["source_message_ids"])
+        self.engine = self.engine.clone_for_agent()
+        self.engine.bind_session_state(self.database, "session-1")
+        self.engine.on_session_start("session-1")
+        self.at_trigger(first)
+        calls.clear()
+        output = self.engine.compress(first)
+        head = engine_module.checkpoint_in(output)
+        self.assertTrue(calls)
+        self.assertFalse(any(row["text"].startswith("Result 0.") for rows in calls for row in rows))
+        self.assertEqual(head["parent_id"], prior["id"])
+        self.assertLess(set(prior["source_message_ids"]), set(head["source_message_ids"]))
+        self.assertTrue(all(row in output for row in active[2:5]))
+        self.assertIn("assistant-3", {row.get("message_uid") for row in output})
+        self.assertEqual(active[-6:], output[-6:])
+
+    def test_do_not_archive_steps_whose_unresolved_work_would_disappear(self):
+        active = self.crowded_exchange(kind="decision")
+        batches = []
+        def update(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            batches.append(json.loads(kw["input"][0]["text"])["excerpts"])
+            if len(batches) == 1:
+                item = self.addition(kind="open_item", epistemic_status="unresolved",
+                                     text="JOB-42 still needs verification.", source_message_ids=["2"])
+            else:
+                item = self.addition(text="Checked.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = update
+        output = self.engine.compress(active)
+        head = engine_module.checkpoint_in(output)
+        self.assertIn(active[3], output)
+        self.assertIn(active[4], output)
+        self.assertNotIn("step-result-0", head["source_message_ids"])
+        self.assertIn(active[3 + len(batches[0])]["message_uid"], head["source_message_ids"])
+        self.assertNotIn("Omitted 1 open_item", " ".join(self.engine.last_result["limitations"]))
+
+    def test_omitted_correction_keeps_its_step_and_linked_evidence(self):
+        active = self.crowded_exchange(kind="decision")
+        calls = []
+        def reply(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            calls.append(json.loads(kw["input"][0]["text"])["excerpts"])
+            if len(calls) == 1:
+                return self.structured_reply({"items": [
+                    self.addition(id="old", source_message_ids=["2"]),
+                    self.addition(kind="correction", text="Use the corrected build for JOB-42.",
+                                  supersedes=["old"], source_message_ids=["4"])]})
+            return self.structured_reply({"items": [self.addition(text="Checked.")]})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active)
+        self.assertTrue(all(row in output for row in active[3:7]))
+        self.assertEqual([r["text"] for r in calls[1]], [r["text"] for r in calls[0][4:]])
+        head = engine_module.checkpoint_in(output)
+        self.assertIn("step-result-2", head["source_message_ids"])
+        self.assertNotIn("step-result-1", head["source_message_ids"])
+
+    def test_later_capacity_failure_preserves_intervening_parallel_step(self):
+        active = self.crowded_exchange(kind="decision")
+        # Let the planner select more than two portions.
+        self.engine.context_length = self.engine.last_result["tokens"] + 3000
+        first = 3 + 2 * 4
+        call = active[first]
+        call["tool_calls"].append({"id": "parallel", "type": "function", "function": {"name": "read", "arguments": "{}"}})
+        other = {"role": "tool", "message_uid": "parallel-row", "tool_call_id": "parallel", "content": "Blocked evidence."}
+        active.insert(first + 2, other)
+        originals = self.database.originals
+        index = next(i for i, row in enumerate(originals) if row.get("message_uid") == call["message_uid"])
+        originals[index] = copy.deepcopy(call)
+        originals.insert(index + 2, copy.deepcopy(other))
+        self.database.commit(active)
+        groups = []
+        def reply(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            excerpts = json.loads(kw["input"][0]["text"])["excerpts"]
+            blocked = any(row["text"] == other["content"] for row in excerpts)
+            groups.append(blocked)
+            item = self.addition(kind="decision", text="Never publish. " * 100,
+                                 source_message_ids=[row["message_id"] for row in excerpts if row["text"] == other["content"]]) if blocked else self.addition(text="Read.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active)
+        head = engine_module.checkpoint_in(output)
+        self.assertEqual(groups[:3], [False, True, False])
+        self.assertTrue(all(row in output for row in active[first:first+3]))
+        self.assertTrue({"step-call-0", "step-result-0"} <= set(head["source_message_ids"]))
+        self.assertTrue(any(f"step-result-{i}" in head["source_message_ids"] for i in range(5, 60)))
+        self.assertTrue({"parallel-row", "step-result-4", "step-call-4"}.isdisjoint(head["source_message_ids"]))
+        self.adopt(output)
+        # A manual revisit must mark the skipped result as older than the checkpoint.
+        seen = []
+        def revisit(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            seen.extend(row.get("older_than_previous") for row in rows if row["text"] == other["content"])
+            return self.structured_reply({"items": [self.addition(text="Read.")]})
+        self.llm.complete_structured = revisit
+        self.engine.compress(output, force=True)
+        self.assertEqual(seen, [True])
+
+    def test_slow_rewrite_consumes_time_without_inflating_the_next_step_estimate(self):
+        active = self.crowded_exchange()
+        # Advance only the worker clock during the rewrite, without sleeping or
+        # replacing the real callback, eligibility, or budget checks.
+        flag = Path(self.directory.name) / "elapsed"
+        clock = flag.with_suffix(".mjs")
+        clock.write_text("import { existsSync, readFileSync } from 'node:fs';\n"
+                         f"const path = {json.dumps(str(flag))};\n"
+                         "const now = performance.now.bind(performance);\n"
+                         "performance.now = () => now() + (existsSync(path) ? Number(readFileSync(path)) : 0);\n")
+        launch = protocol.subprocess.Popen
+        def with_clock(args, **kwargs):
+            if str(args[-1]).endswith("worker.js"):
+                args = [args[0], "--import", clock.as_uri(), *args[1:]]
+            return launch(args, **kwargs)
+        for elapsed, expected in [(120000, True), (225000, False)]:
+            flag.unlink(missing_ok=True)
+            calls = []
+            respond = self.crowded_reply(calls)
+            def reply(**kw):
+                if "edits" in kw["json_schema"]["properties"]:
+                    flag.write_text(str(elapsed))
+                return respond(**kw)
+            self.llm.complete_structured = reply
+            with self.subTest(elapsed=elapsed), patch.object(protocol.subprocess, "Popen", side_effect=with_clock):
+                result = self.engine.compress(active)
+                self.assertEqual("later" in calls, expected)
+                self.assertTrue(self.engine._last_compression_made_progress)
+                self.assertNotEqual(engine_module.checkpoint_in(active)["id"], engine_module.checkpoint_in(result)["id"])
+
+    def test_deferred_portions_do_not_count_as_freed_space(self):
+        active = self.crowded_exchange(kind="decision")
+        seen = []
+        def reply(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            older = all(row.get("older_than_previous") for row in rows)
+            seen.append(older)
+            # First pass keeps just the opening portion. On the next pass
+            # every fresh portion is blocked, so only older work can help.
+            blocked = (len(seen) == 1) if first else not older
+            if blocked:
+                return self.structured_reply({"items": [self.addition(kind="canon", text="Keep intact. " * 110,
+                    source_message_ids=[row["message_id"] for row in rows])]})
+            return self.structured_reply({"items": [self.addition(text="Read.")]})
+        first = True
+        self.llm.complete_structured = reply
+        output = self.adopt(self.engine.compress(active))
+        prior = engine_module.checkpoint_in(output)
+        self.assertNotIn("step-result-0", prior["source_message_ids"])
+        first = False
+        self.at_trigger(output)
+        seen.clear()
+        next_output = self.engine.compress(output, current_tokens=self.engine.last_result["tokens"])
+        head = engine_module.checkpoint_in(next_output)
+        self.assertTrue(seen)
+        self.assertFalse(seen[0])
+        self.assertTrue(seen[-1])
+        self.assertEqual(head["parent_id"], prior["id"])
+        self.assertLess(set(prior["source_message_ids"]), set(head["source_message_ids"]))
+        self.assertIn("step-result-0", head["source_message_ids"])
+        self.assertEqual(output[-6:], next_output[-6:])
+
+    def test_no_progress_when_all_finished_steps_are_blocked(self):
+        active = self.crowded_exchange()
+        before = copy.deepcopy(self.database.active)
+        batches = []
+        def blocked(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            batches.append(json.loads(kw["input"][0]["text"])["excerpts"])
+            return self.structured_reply({"items": [self.addition(kind="decision", text="Only exact records. " * 80)]})
+        self.llm.complete_structured = blocked
+        self.assertEqual(self.engine.compress(active, current_tokens=self.engine.last_result["tokens"]), active)
+        self.assertGreater(len(batches), 1)
+        self.assertEqual(self.engine.last_error, "SUMMARY_CAPACITY")
+        self.assertEqual(before, self.database.active)
 
     def test_compact_labels_reserve_existing_ids_and_remap_dependent_links(self):
         messages = self.initial()

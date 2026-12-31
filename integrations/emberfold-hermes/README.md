@@ -188,6 +188,25 @@ already fits the context window starts with a smaller portion. An oversized
 finished exchange can give up complete tool steps while its request and final
 answer stay in the conversation.
 
+When a nearly full checkpoint cannot accept the required evidence for a group
+of finished steps, the worker leaves the cited steps in the conversation with
+all their tool results. It also keeps the evidence for a new correction or
+unresolved task that would otherwise be omitted. The worker can offer the
+remaining complete steps in that group to the summarizer once more with
+fresh citations, then continue to later groups. This never executes a tool.
+Only successful portions contribute source IDs and new links.
+If no group fits, the previous checkpoint remains in effect.
+
+Later automatic passes prefer eligible steps newer than the checkpoint over
+revisiting the same blocked steps. When newer steps alone cannot free enough
+space, the worker can reconsider older eligible steps individually, largest
+first. Only successful portions count toward the estimated reduction. This
+plan stops at the configured `max_passes` portion limit or sooner if time
+runs low. A retained step that predates a covered step stays marked as older
+evidence after restart. It cannot close or replace a more recent item.
+Edits and review consume time from the same deadline. The worker estimates
+the cost of a further portion from earlier summary calls.
+
 The worker normally saves the one reviewed rewrite for the final portion.
 If an earlier portion would fail or omit every addition, it can use that
 rewrite instead. The worker can also shorten checkpoint-local item IDs
