@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Hermes can prioritize a large deferred tool transaction over a smaller
+  batch when a checkpoint is nearly full. A slow initial model call stops
+  affecting the time estimate after three more summary calls.
+
 - Hermes can process a large exchange in smaller steps when a nearly full
   checkpoint blocks compaction. An early portion can use the existing reviewed
   rewrite, with shorter local item IDs and whole-group omissions if necessary.

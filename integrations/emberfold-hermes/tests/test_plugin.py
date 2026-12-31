@@ -1972,6 +1972,51 @@ class EngineTests(unittest.TestCase):
         self.assertIn("assistant-3", {row.get("message_uid") for row in output})
         self.assertEqual(active[-6:], output[-6:])
 
+    def retry_large_step(self):
+        active = self.crowded_exchange(kind="decision")
+        # An expensive replay carrier can make a short step dominate the actual request.
+        for rows in (active, self.database.originals, self.database.active):
+            next(row for row in rows if row.get("message_uid") == "step-call-0")["reasoning_content"] = "Private replay. " * 2000
+        batches = []
+        def update(**kw):
+            if "edits" in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": []})
+            rows = json.loads(kw["input"][0]["text"])["excerpts"]
+            batches.append(rows)
+            item = self.addition(kind="canon", text="Keep this intact. " * 100) if block and len(batches) == 1 else self.addition(text="Read.")
+            return self.structured_reply({"items": [item]})
+        self.llm.complete_structured = update
+        block = True
+        with self.replay_route(frozenset()):
+            first = self.adopt(self.engine.compress(active))
+        self.assertNotIn("step-result-0", engine_module.checkpoint_in(first)["source_message_ids"])
+        block = False
+        batches.clear()
+        with self.replay_route(frozenset({"reasoning_content"})):
+            self.at_trigger(first)
+            output = self.engine.compress(first)
+        return first, batches, output
+
+    def test_large_deferred_step_precedes_a_smaller_fresh_batch(self):
+        first, batches, output = self.retry_large_step()
+        self.assertEqual(len(batches), 1)
+        self.assertTrue(all(row.get("older_than_previous") for row in batches[0]))
+        self.assertNotIn("Private replay", json.dumps(batches))
+        prior = set(engine_module.checkpoint_in(first)["source_message_ids"])
+        head = engine_module.checkpoint_in(output)
+        self.assertEqual(set(head["source_message_ids"]) - prior, {"step-call-0", "step-result-0"})
+        self.assertEqual(first[-6:], output[-6:])
+
+    def test_one_portion_budget_reserves_the_only_attempt_for_fresh_work(self):
+        self.engine.settings["max_passes"] = 1
+        self.engine.config["plugins"]["entries"]["emberfold-hermes"]["settings"]["max_passes"] = 1
+        first, batches, output = self.retry_large_step()
+        self.assertEqual(len(batches), 1)
+        self.assertFalse(any(row.get("older_than_previous") for row in batches[0]))
+        head = engine_module.checkpoint_in(output)
+        self.assertNotIn("step-result-0", head["source_message_ids"])
+        self.assertLess(set(engine_module.checkpoint_in(first)["source_message_ids"]), set(head["source_message_ids"]))
+
     def test_do_not_archive_steps_whose_unresolved_work_would_disappear(self):
         active = self.crowded_exchange(kind="decision")
         batches = []
@@ -2060,10 +2105,8 @@ class EngineTests(unittest.TestCase):
         self.engine.compress(output, force=True)
         self.assertEqual(seen, [True])
 
-    def test_slow_rewrite_consumes_time_without_inflating_the_next_step_estimate(self):
-        active = self.crowded_exchange()
-        # Advance only the worker clock during the rewrite, without sleeping or
-        # replacing the real callback, eligibility, or budget checks.
+    def worker_clock(self):
+        # Control only the Node planning clock. Keep the real callback and budget checks.
         flag = Path(self.directory.name) / "elapsed"
         clock = flag.with_suffix(".mjs")
         clock.write_text("import { existsSync, readFileSync } from 'node:fs';\n"
@@ -2075,6 +2118,30 @@ class EngineTests(unittest.TestCase):
             if str(args[-1]).endswith("worker.js"):
                 args = [args[0], "--import", clock.as_uri(), *args[1:]]
             return launch(args, **kwargs)
+        return flag, patch.object(protocol.subprocess, "Popen", side_effect=with_clock)
+
+    def test_estimate_excludes_an_initial_delay_after_three_more_summaries(self):
+        active = self.structured_turn(steps=120)
+        self.at_trigger(active)
+        self.engine.context_length = self.engine.last_result["tokens"] + 3000
+        flag, clock = self.worker_clock()
+        times = [50000, 80000, 110000, 145000, 190000]
+        count = 0
+        def update(**kw):
+            nonlocal count
+            flag.write_text(str(times[count]))
+            count += 1
+            return self.structured_reply({"items": [self.addition(id=f"record{count}", text="Read.")]})
+        self.llm.complete_structured = update
+        with clock:
+            result = self.engine.compress(active)
+        self.assertEqual(count, len(times))
+        self.assertEqual(len(engine_module.checkpoint_in(result)["summary"]["items"]), 1 + len(times))
+        self.assertEqual(result[-6:], active[-6:])
+
+    def test_slow_rewrite_consumes_time_without_inflating_the_next_step_estimate(self):
+        active = self.crowded_exchange()
+        flag, clock = self.worker_clock()
         for elapsed, expected in [(120000, True), (225000, False)]:
             flag.unlink(missing_ok=True)
             calls = []
@@ -2084,7 +2151,7 @@ class EngineTests(unittest.TestCase):
                     flag.write_text(str(elapsed))
                 return respond(**kw)
             self.llm.complete_structured = reply
-            with self.subTest(elapsed=elapsed), patch.object(protocol.subprocess, "Popen", side_effect=with_clock):
+            with self.subTest(elapsed=elapsed), clock:
                 result = self.engine.compress(active)
                 self.assertEqual("later" in calls, expected)
                 self.assertTrue(self.engine._last_compression_made_progress)

@@ -190,7 +190,7 @@ type Exchange = PrepareRequest['exchanges'][number];
 type Group = z.infer<typeof EnvelopeSchema>['groups'][number];
 type Plan = {
   request: PrepareRequest; chosen: ReadonlySet<string>; parts: string[][];
-  /** Previously deferred steps to consider only if newer ones free too little space. */
+  /** Previously deferred steps, largest projected size first. */
   reserve?: { steps: string[][]; size: (ids: string[]) => number; target: number };
 };
 
@@ -280,8 +280,8 @@ function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reaso
     const steps = older.flatMap(exchange => groupByFirst.get(exchange.message_ids[0]!)?.steps ?? []);
     const fresh = steps.filter(step => step.every(id => !earlier.has(id)));
     if (fresh.length < steps.length && size(steps.flat()) >= headroom / 2 * bytesPerToken) {
-      // A selection only frees space if it commits. Keep older steps in
-      // reserve instead of counting blocked portions against the target.
+      // A selection only frees space if it commits. Track older steps separately
+      // so they never share a summary batch with newer evidence.
       const deferred = steps.filter(step => step.some(id => earlier.has(id))).sort((a, b) => size(b) - size(a));
       const plan = planned(request, steps);
       return { ...plan, parts: fresh, reserve: { steps: deferred, size, target: missing } };
@@ -424,14 +424,24 @@ type Clock = { optional: boolean; more: boolean; canDefer: boolean; roomFor: (ca
  * time runs short, the pass keeps what it has and the remaining messages stay in the conversation.
  */
 async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: PrepareRequest, adapters: Adapters, replay: Replay, clock: Clock, requests: ReadonlyMap<string, string>): Promise<PrepareResult> {
-  const batches = portions(plan.request, plan.parts).map(parts => ({ parts, retry: false }));
+  const batches: { parts: string[][]; retry: boolean }[] = [];
   const crowded = nearlyFull(payload);
-  // Retry a previously deferred step on its own. Do not mix older evidence
-  // with the fresh portion or with steps from unrelated exchanges.
-  for (const step of plan.reserve?.steps ?? []) batches.push({ parts: [step], retry: false });
+  const { policy } = plan.request;
+  const reserve = plan.reserve;
+  let cursor = 0;
+  for (const parts of portions(plan.request, plan.parts)) {
+    // One large deferred transaction can free more than a whole new batch.
+    // Offer at most one before each batch so fresh evidence still advances.
+    const step = reserve?.steps[cursor];
+    if (reserve && step && batches.length + 1 < policy.max_passes && reserve.size(step) > reserve.size(parts.flat())) {
+      batches.push({ parts: [step], retry: false });
+      cursor++;
+    }
+    batches.push({ parts, retry: false });
+  }
+  for (const step of reserve?.steps.slice(cursor) ?? []) batches.push({ parts: [step], retry: false });
   if (batches.length < 2 && !plan.reserve && (!crowded || !plan.parts.every(part => part.every(id => requests.has(id)))))
     return prepareContext(first, adapters);
-  const { policy } = plan.request;
   let window = payload;
   let done: PrepareResult | undefined;
   let deferred = 0;
@@ -551,9 +561,11 @@ async function main(): Promise<void> {
   let unlinkedSummaryItems = 0;
   let rejection: Rejection | null = null;
   const began = performance.now();
-  let slowestSummary = 0;
+  // A single queue delay should expire after three subsequent summaries.
+  // Use the slowest recent call, leaving the same deadline margin for publication.
+  const recentDurations: number[] = [];
   const clock: Clock = { optional: false, more: false, canDefer: false,
-    roomFor: calls => performance.now() - began + calls * slowestSummary * 1.25 < request.timeout_ms * 0.85 };
+    roomFor: calls => performance.now() - began + calls * Math.max(0, ...recentDurations) * 1.25 < request.timeout_ms * 0.85 };
   const preparation = request.operation === 'prepare' || request.operation === 'rebuild'
     ? PrepareRequestSchema.parse(request.payload) : null;
   const summaryBudget = preparation?.policy.summary_max_tokens ?? 4000;
@@ -621,7 +633,10 @@ async function main(): Promise<void> {
     const result = SummaryReplySchema.parse(await callback('summarize', { messages, max_tokens: maxTokens, schema, mode, optional: clock.optional || mode !== 'full' && mode !== 'incremental' }));
     // A rewrite of the whole checkpoint can take much longer than one more
     // portion. Its elapsed time already counts against the shared deadline.
-    if (mode === 'incremental' || mode === 'full') slowestSummary = Math.max(slowestSummary, performance.now() - started);
+    if (mode === 'incremental' || mode === 'full') {
+      recentDurations.push(performance.now() - started);
+      if (recentDurations.length > 3) recentDurations.shift();
+    }
     if ('stopped' in result) throw new Error('INVALID_SUMMARY: the summarizer did not finish in time');
     receivedSummary = true;
     if ('invalid_summary' in result) {

@@ -197,15 +197,17 @@ fresh citations, then continue to later groups. This never executes a tool.
 Only successful portions contribute source IDs and new links.
 If no group fits, the previous checkpoint remains in effect.
 
-Later automatic passes prefer eligible steps newer than the checkpoint over
-revisiting the same blocked steps. When newer steps alone cannot free enough
-space, the worker can reconsider older eligible steps individually, largest
-first. Only successful portions count toward the estimated reduction. This
-plan stops at the configured `max_passes` portion limit or sooner if time
-runs low. A retained step that predates a covered step stays marked as older
+When the checkpoint is nearly full, automatic passes can reconsider earlier
+steps individually, largest first. If a single older transaction would free
+more space than the next batch of newer evidence, the worker can try it
+first. At most one such step precedes each new batch, and only when the
+`max_passes` limit allows another portion. Only successful portions count
+toward the estimated reduction. A deferred step stays marked as older
 evidence after restart. It cannot close or replace a more recent item.
-Edits and review consume time from the same deadline. The worker estimates
-the cost of a further portion from earlier summary calls.
+
+The worker estimates the cost of another portion from the slowest of the
+last three summary calls. This lets a temporary queue delay age out. Edits
+and review consume time from the same deadline.
 
 The worker normally saves the one reviewed rewrite for the final portion.
 If an earlier portion would fail or omit every addition, it can use that
