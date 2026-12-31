@@ -413,6 +413,9 @@ function summaryPrompt(prompt: string, earlier: ReadonlySet<string>, requests: R
     } : {}) });
 }
 
+// Collect only omissions from portions that made it into the returned checkpoint.
+type TrackingAdapters = Adapters & { omitted: Summary['items'] };
+
 class StepCapacity extends Error {
   constructor(readonly sources: ReadonlySet<string>) {
     super('SUMMARY_CAPACITY: required evidence does not fit');
@@ -426,7 +429,7 @@ type Clock = { optional: boolean; more: boolean; canDefer: boolean; roomFor: (ca
  * Summarizes a plan one portion at a time. Each portion yields a complete checkpoint, so when a later one fails or the
  * time runs short, the pass keeps what it has and the remaining messages stay in the conversation.
  */
-async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: PrepareRequest, adapters: Adapters, replay: Replay, clock: Clock, requests: ReadonlyMap<string, string>): Promise<PrepareResult> {
+async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: PrepareRequest, adapters: TrackingAdapters, replay: Replay, clock: Clock, requests: ReadonlyMap<string, string>): Promise<PrepareResult> {
   const batches: { parts: string[][]; retry: boolean }[] = [];
   const crowded = nearlyFull(payload);
   const { policy } = plan.request;
@@ -458,9 +461,11 @@ async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: Pre
       clock.canDefer = crowded && portion.every(part => part.every(id => requests.has(id)));
       const next = planned(window, portion);
       replay.choose(next.request, next.chosen);
+      const mark = adapters.omitted.length;
       try {
         const result = await prepareContext({ ...next.request, policy, force: !!done || first.force }, adapters);
         if (!result.candidate_checkpoint) {
+          adapters.omitted.length = mark;
           if (!done) return result;
           break;
         }
@@ -468,6 +473,7 @@ async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: Pre
         done = result;
         if (plan.reserve) freed += plan.reserve.size(portion.flat());
       } catch (error) {
+        adapters.omitted.length = mark;
         if (clock.canDefer && error instanceof StepCapacity) {
           // Only retry independent whole steps, once, with fresh citations. Never
           // commit a partial transaction or reuse the rejected model response.
@@ -493,7 +499,7 @@ async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: Pre
 }
 
 async function prepare(
-  payload: z.infer<typeof PrepareRequestSchema>, adapters: Adapters, receivedSummary: () => boolean,
+  payload: z.infer<typeof PrepareRequestSchema>, adapters: TrackingAdapters, receivedSummary: () => boolean,
   reasoning: Record<string, string>, replay: Replay, groups: Group[], finalPass: boolean, requests: Map<string, string>, projection: Projection, clock: Clock, earlier: ReadonlySet<string>, limits: WindowLimits
 ): Promise<unknown> {
   if (payload.dry_run) return prepareContext(payload, adapters);
@@ -523,6 +529,7 @@ async function prepare(
       return { ...sealed(result, payload), tokens_before: measured };
     } catch (error) {
       if (request === payload || !(error instanceof Error) || !error.message.startsWith('CONTEXT_BUDGET_EXCEEDED:')) throw error;
+      adapters.omitted.length = 0;
       requests.clear();
       replay.choose(payload, new Set(wholeExchanges(payload).older.flatMap(exchange => exchange.message_ids)));
       return { ...await prepareContext(limits ? { ...payload, force: true } : payload, adapters), tokens_before: measured };
@@ -557,11 +564,11 @@ async function main(): Promise<void> {
   const signal = AbortSignal.timeout(request.timeout_ms);
   let served: { provider: string; model: string } | null = null;
   let receivedSummary = false;
-  const omissions = new Map<string, number>();
+  const omitted: Summary['items'] = [];
   let triedConsolidation = false;
   const fit = (room: ReturnType<typeof makeRoom>): Summary => {
     if (!room) throw new Error('SUMMARY_CAPACITY: no safe group can be omitted');
-    for (const item of room.omitted) omissions.set(item.kind, (omissions.get(item.kind) ?? 0) + 1);
+    omitted.push(...room.omitted);
     return room.summary;
   };
   let repairedSummaryItems = 0;
@@ -672,7 +679,7 @@ async function main(): Promise<void> {
     // The core owns the single retry. Never pass rejected text back as a full replacement.
     return '';
   };
-  const adapters: Adapters = { signal, countTokens: (messages, tools) => {
+  const adapters: TrackingAdapters = { omitted, signal, countTokens: (messages, tools) => {
     const key = sha256(canonical([messages, tools]));
     const cached = requestCounts.get(key);
     if (cached) return cached;
@@ -778,6 +785,18 @@ async function main(): Promise<void> {
       (result as PrepareResult).tokens.method = 'estimate';
       const label = 'Token count is an estimate, not a provider measurement.';
       if (!result.limitations.includes(label)) result.limitations.push(label);
+    }
+    const head = (result as PrepareResult).candidate_checkpoint;
+    const omissions = new Map<string, number>();
+    if (head && omitted.length) {
+      // Only the final validated checkpoint may supply recall targets. The host
+      // extracts bounded keywords and never writes this prose to diagnostics.
+      const covered = new Set(head.source_message_ids);
+      const valid = omitted.filter(item => item.source_message_ids.every(id => covered.has(id)));
+      for (const item of valid) omissions.set(item.kind, (omissions.get(item.kind) ?? 0) + 1);
+      const hints = valid.filter(item => item.kind === 'observation')
+        .slice(-80).map(({ text, source_message_ids }) => ({ text, source_message_ids }));
+      if (hints.length) Object.assign(result, { omitted_observations: hints });
     }
     if (omissions.size)
       result.limitations.push('Fitted valid summary items to the checkpoint budget while keeping their source references and relationships intact. Recall still returns the sources of the items left out. Omitted ' + [...omissions].map(([kind, n]) => n + ' ' + kind).join(', ') + '.');

@@ -182,6 +182,20 @@ also keep linked groups together. Decisions, canon and explicit prohibitions sta
 in the summary. If no safe group can leave, SUMMARY_CAPACITY preserves the input
 and reports the limit. Exact protections remain separate from summary wording.
 
+When an observation cannot fit, the Hermes handoff can include a short
+`recall_hints` entry. It gives up to three keywords shared by the observation
+and its cited sources, or a tool name or generic label when none match.
+These cues point to the original evidence. They do not preserve omitted prose
+or establish outcomes. Failed portions and uncovered sources supply no hints.
+
+Up to 80 recent distinct hints share a 4 KiB directory outside the summary.
+The plugin counts the entire rendered request including the directory. It can
+drop the hints to respect the context limit, preserve progress or reach the
+configured target. Rebuilds derive fresh hints from originals. The Hermes
+adapter reads both the original version 1 handoff and version 2 with hints.
+The core checkpoint schema stays the same. Older plugins cannot open a
+version 2 handoff. Keep a session backup before downgrading.
+
 A large pass runs in portions, oldest first. Each portion ends with a complete checkpoint.
 If a later one fails or the time runs short, the pass keeps what it has and the remaining
 messages stay in the conversation. At 95% of the summary budget, a pass that
@@ -250,7 +264,19 @@ It does not directly edit the transcript or claim publication before that commit
 The read-only `emberfold_recall` model tool recovers at most 16 cited messages
 and 64 KiB from the current conversation, never arbitrary files or URLs.
 
-Use `{"message_ids":["source-id"]}` for specific sources. To narrow a recovery
+Use `{"message_ids":["source-id"]}` for specific sources. For additional details,
+pass `{"detail_id":"0123456789ab"}` with an ID from the handoff, or use
+`{"list_details":true}` alone to list hints and up to 32 recently covered
+complete tool transactions of at most 32 messages each. Each inline row has
+the form `[detail_id, keywords, positions]`. In the listing, the `at` positions
+start at 1 in the checkpoint's `source_message_ids`. The transaction list works
+on older checkpoints too. A detail lookup returns the unverified sources
+without reasoning, or their IDs for smaller requests if the output would
+exceed the limits. When a session still advertises the old tool schema, a
+single `{"message_ids":["@detail:0123456789ab"]}` resolves a hint printed in
+the active handoff. A real message ID always takes precedence.
+
+To narrow a recovery
 check, use `{"uncertain_effects":true}` alone. The tool searches the validated
 checkpoint sources for explicit unknown or partial effects, including recorded
 timeouts and structured completion-unknown errors. A skipped call, a denial,

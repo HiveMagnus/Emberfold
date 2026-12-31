@@ -458,9 +458,11 @@ async function prepareInPortions(payload, plan, first, adapters, replay, clock, 
             clock.canDefer = crowded && portion.every(part => part.every(id => requests.has(id)));
             const next = planned(window, portion);
             replay.choose(next.request, next.chosen);
+            const mark = adapters.omitted.length;
             try {
                 const result = await prepareContext({ ...next.request, policy, force: !!done || first.force }, adapters);
                 if (!result.candidate_checkpoint) {
+                    adapters.omitted.length = mark;
                     if (!done)
                         return result;
                     break;
@@ -471,6 +473,7 @@ async function prepareInPortions(payload, plan, first, adapters, replay, clock, 
                     freed += plan.reserve.size(portion.flat());
             }
             catch (error) {
+                adapters.omitted.length = mark;
                 if (clock.canDefer && error instanceof StepCapacity) {
                     // Only retry independent whole steps, once, with fresh citations. Never
                     // commit a partial transaction or reuse the rejected model response.
@@ -534,6 +537,7 @@ async function prepare(payload, adapters, receivedSummary, reasoning, replay, gr
         catch (error) {
             if (request === payload || !(error instanceof Error) || !error.message.startsWith('CONTEXT_BUDGET_EXCEEDED:'))
                 throw error;
+            adapters.omitted.length = 0;
             requests.clear();
             replay.choose(payload, new Set(wholeExchanges(payload).older.flatMap(exchange => exchange.message_ids)));
             return { ...await prepareContext(limits ? { ...payload, force: true } : payload, adapters), tokens_before: measured };
@@ -571,13 +575,12 @@ async function main() {
     const signal = AbortSignal.timeout(request.timeout_ms);
     let served = null;
     let receivedSummary = false;
-    const omissions = new Map();
+    const omitted = [];
     let triedConsolidation = false;
     const fit = (room) => {
         if (!room)
             throw new Error('SUMMARY_CAPACITY: no safe group can be omitted');
-        for (const item of room.omitted)
-            omissions.set(item.kind, (omissions.get(item.kind) ?? 0) + 1);
+        omitted.push(...room.omitted);
         return room.summary;
     };
     let repairedSummaryItems = 0;
@@ -693,7 +696,7 @@ async function main() {
         // The core owns the single retry. Never pass rejected text back as a full replacement.
         return '';
     };
-    const adapters = { signal, countTokens: (messages, tools) => {
+    const adapters = { omitted, signal, countTokens: (messages, tools) => {
             const key = sha256(canonical([messages, tools]));
             const cached = requestCounts.get(key);
             if (cached)
@@ -819,6 +822,20 @@ async function main() {
             const label = 'Token count is an estimate, not a provider measurement.';
             if (!result.limitations.includes(label))
                 result.limitations.push(label);
+        }
+        const head = result.candidate_checkpoint;
+        const omissions = new Map();
+        if (head && omitted.length) {
+            // Only the final validated checkpoint may supply recall targets. The host
+            // extracts bounded keywords and never writes this prose to diagnostics.
+            const covered = new Set(head.source_message_ids);
+            const valid = omitted.filter(item => item.source_message_ids.every(id => covered.has(id)));
+            for (const item of valid)
+                omissions.set(item.kind, (omissions.get(item.kind) ?? 0) + 1);
+            const hints = valid.filter(item => item.kind === 'observation')
+                .slice(-80).map(({ text, source_message_ids }) => ({ text, source_message_ids }));
+            if (hints.length)
+                Object.assign(result, { omitted_observations: hints });
         }
         if (omissions.size)
             result.limitations.push('Fitted valid summary items to the checkpoint budget while keeping their source references and relationships intact. Recall still returns the sources of the items left out. Omitted ' + [...omissions].map(([kind, n]) => n + ' ' + kind).join(', ') + '.');

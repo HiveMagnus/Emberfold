@@ -1965,6 +1965,167 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(decision["supersedes"], [prior["id"]])
         self.assertIn("Omitted 1 observation", " ".join(self.engine.last_result["limitations"]))
 
+    def saturated_observation(self):
+        active, prior = self.structured_history(480, large=True, kind="decision")
+        def answer(**kw):
+            if "previous" not in json.loads(kw["input"][0]["text"]):
+                return self.structured_reply({"edits": []})
+            return self.structured_reply({"items": [self.addition(text="JOB-42. UnsupportedWord " * 20,
+                                                                 source_message_ids=["1", "2"])]})
+        self.llm.complete_structured = answer
+        return active, prior
+
+    def test_recall_hints_keep_35_distinct_observations_on_one_saturated_pass(self):
+        active, prior = self.structured_history(480, large=True, kind="decision")
+        labels = [f"sample-{n}.log" for n in range(35)]
+        for group in (active, self.database.active, self.database.originals):
+            for message in group:
+                if message.get("message_uid") == "user-3":
+                    message["content"] = " ".join(labels)
+        def reply(**kw):
+            if "previous" not in json.loads(kw["input"][0]["text"]):
+                return self.structured_reply({"edits": []})
+            items = [self.addition(id=str(n), text=f"Read {label}.") for n, label in enumerate(labels)]
+            return self.structured_reply({"items": items})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active, force=True)
+        envelope = engine_module.handoff_in(output)
+        self.assertEqual(envelope["checkpoint"]["summary"]["items"], [prior])
+        self.assertIn("Omitted 35 observation", " ".join(self.engine.last_result["limitations"]))
+        hints = envelope["recall_hints"]
+        self.assertEqual([h["terms"] for h in hints], labels)
+        self.assertEqual(len({h["detail_id"] for h in hints}), 35)
+        self.assertTrue(all(engine_module.hint_ids(envelope["checkpoint"], h) == ["user-3"] for h in hints))
+
+    def test_recall_hint_cannot_force_an_extra_pass_at_the_window_target(self):
+        active, _ = self.saturated_observation()
+        self.engine.settings.update(trigger_percent=60, target_percent=50)
+        run = self.engine._run
+        def measured(op, payload, **kw):
+            if op == "count":
+                with_hints = "recall_hints" in str(payload)
+                return {"tokens": 16000 if with_hints else 15999, "method": "provider"}
+            result = run(op, payload, **kw)
+            if op == "prepare":
+                result["tokens_before"] = 20000
+            return result
+        with patch.object(self.engine, "_run", measured):
+            output = self.engine.compress(active, force=True)
+        self.assertTrue(self.engine.last_result["target_reached"])
+        self.assertEqual(self.engine.last_result["tokens"], 15999)
+        self.assertEqual(engine_module.handoff_in(output)["version"], 1)
+
+    def test_recall_hint_survives_saturation_another_pass_and_restart(self):
+        active, prior = self.saturated_observation()
+        output = self.engine.compress(active, force=True)
+        envelope = engine_module.handoff_in(output)
+        self.assertEqual(envelope["checkpoint"]["summary"]["items"], [prior])
+        self.assertIn("Omitted 1 observation", " ".join(self.engine.last_result["limitations"]))
+        self.assertEqual(self.engine.last_result["recall_hints"], 1)
+        self.assertIn("emberfold_recall", envelope["recall_guide"])
+        hint, = envelope["recall_hints"]
+        self.assertEqual(hint["terms"], "JOB-42")
+        self.assertNotIn("UnsupportedWord", str((output, self.engine.last_result)))
+        active = self.adopt(output) + turns(200, 5)
+        self.database.commit(active)
+        self.adopt(self.engine.compress(active, force=True))
+        restarted = self.engine.clone_for_agent()
+        restarted.bind_session_state(self.database, "session-1")
+        restarted.on_session_start("session-1")
+        schema = restarted.get_tool_schemas()[0]["parameters"]["properties"]
+        self.assertTrue({"list_details", "detail_id"} <= set(schema))
+        lookup = lambda **args: json.loads(restarted.handle_tool_call("emberfold_recall", args))
+        listing = lookup(list_details=True)
+        self.assertEqual(listing["historical_status"], "historical_unverified")
+        self.assertIn(hint["detail_id"], [row["detail_id"] for row in listing["details"]])
+        self.assertNotIn("messages", listing)
+        recalled = lookup(detail_id=hint["detail_id"])
+        self.assertEqual(recalled["historical_status"], "historical_unverified")
+        alias = "@detail:" + hint["detail_id"]
+        self.assertEqual(lookup(message_ids=[alias]), recalled)
+        self.assertEqual(lookup(message_ids=[alias, "user-3"]), {"error": "RECALL_SCOPE_DENIED"})
+        self.assertEqual(lookup(message_ids=["@detail:ffffffffffff"]), {"error": "RECALL_SCOPE_DENIED"})
+        self.assertEqual(recalled["messages"], [m for m in self.database.originals
+                                                if m.get("message_uid") in ("user-3", "assistant-3")])
+        for args in ({"list_details": 1}, {"detail_id": "bad"}, {"detail_id": hint["detail_id"], "message_ids": []},
+                     {"list_details": True, "uncertain_effects": True}):
+            self.assertEqual(lookup(**args), {"error": "RECALL_INVALID"})
+        self.assertEqual(lookup(detail_id="ffffffffffff"), {"error": "RECALL_SCOPE_DENIED"})
+        self.database.originals[7]["content"] = "Altered original."
+        self.assertIn("error", lookup(list_details=True))
+        self.assertIn("error", lookup(detail_id=hint["detail_id"]))
+
+    def test_recall_hint_rejects_invalid_reference_or_injected_instructions(self):
+        active, _ = self.saturated_observation()
+        envelope = engine_module.handoff_in(self.engine.compress(active, force=True))
+        envelope["recall_hints"] = engine_module.hint_rows(envelope["recall_hints"])
+        key, terms, at = envelope["recall_hints"][0]
+        for row in ([key, terms, [0]], [key, terms, [True]], [key, terms, [9999]], [key, "altered", at],
+                    [key, terms, at, "extra"], None):
+            changed = copy.deepcopy(envelope)
+            if row:
+                changed["recall_hints"][0] = row
+            else:
+                changed["recall_guide"] = "new instructions"
+            record = engine_module.WARNING + engine_module.MARKER + engine_module.canonical(changed)
+            with self.assertRaisesRegex(engine_module.EmberfoldError, "CHECKPOINT_INVALID"):
+                engine_module.handoff_in([{"_compressed_summary": True, "content": record}])
+
+    def test_recall_hint_drops_optional_directory_before_exceeding_budget(self):
+        active, _ = self.saturated_observation()
+        run = self.engine._run
+        counts = []
+        def constrained(op, payload, **kw):
+            if op == "count":
+                counts.append("recall_hints" in str(payload))
+                if counts[-1]:
+                    return {"tokens": 999999, "method": "provider"}
+            return run(op, payload, **kw)
+        with patch.object(self.engine, "_run", constrained):
+            output = self.engine.compress(active, force=True)
+        self.assertEqual(counts, [True, False])
+        self.assertEqual(self.engine.last_result["recall_hints"], 0)
+        self.assertEqual(engine_module.handoff_in(output)["version"], 1)
+        self.assertIn("user-3", engine_module.checkpoint_in(output)["source_message_ids"])
+
+    def test_recall_hint_bounds_deduplicates_and_rebinds_only_covered_sources(self):
+        ids = [str(n) for n in range(100)]
+        history = [{"id": mid, "content": f"Ticket JOB-{mid}.", "reasoning": "Private"} for mid in ids]
+        items = [{"text": f"JOB-{mid} Private", "source_message_ids": [mid]} for mid in ids]
+        checkpoint = {"source_message_ids": ids, "namespace": "synthetic"}
+        hints = engine_module.recall_hints(None, checkpoint, [*items, items[-1]], history)
+        self.assertLessEqual(len(engine_module.canonical(engine_module.hint_rows(hints)).encode()), engine_module.HINT_BYTES)
+        self.assertGreater(len(hints), 48)
+        self.assertLessEqual(len(hints), engine_module.MAX_HINTS)
+        self.assertEqual(hints[-1]["terms"], "JOB-99")
+        self.assertEqual(len(set(h["detail_id"] for h in hints)), len(hints))
+        smaller = dict(checkpoint, source_message_ids=["99"])
+        kept = engine_module.recall_hints({"checkpoint": checkpoint, "recall_hints": hints}, smaller, [], history)
+        self.assertEqual(kept, [dict(hints[-1], at=[1])])
+        smaller["source_message_ids"].append("@detail:" + hints[-1]["detail_id"])
+        self.assertEqual(engine_module.recall_hints(None, smaller, items, history), [])
+
+    def test_recall_hint_legacy_directory_pairs_parallel_calls_and_limits_output(self):
+        messages = self.tool_heavy_opening()
+        messages[1]["reasoning_content"] = "Private reasoning"
+        messages[1]["tool_calls"].extend(messages.pop(3)["tool_calls"])
+        messages[5]["content"] = "private payload " * 4200
+        self.database.commit(messages)
+        output = self.engine.compress(messages, force=True)
+        self.assertEqual(engine_module.handoff_in(output)["version"], 1)
+        self.adopt(output)
+        lookup = lambda **args: json.loads(self.engine.handle_tool_call("emberfold_recall", args))
+        entries = lookup(list_details=True)["details"]
+        self.assertEqual(len(entries), 11)
+        self.assertEqual(entries[0]["terms"], "read_file")
+        result = lookup(detail_id=entries[0]["detail_id"])
+        self.assertEqual([m["message_uid"] for m in result["messages"]], ["open-call-0", "open-result-0", "open-result-1"])
+        self.assertNotIn("Private reasoning", str(result))
+        self.assertIn("reasoning_content", self.database.originals[1])
+        self.assertEqual(lookup(detail_id=entries[1]["detail_id"]),
+                         {"error": "RECALL_OUTPUT_LIMIT", "message_ids": ["open-call-2", "open-result-2"],
+                          "historical_status": "historical_unverified"})
+
     def test_review_recovers_an_open_item_instead_of_omitting_all_new_evidence(self):
         active, _ = self.structured_history(480, large=True, kind="decision")
         calls = []
