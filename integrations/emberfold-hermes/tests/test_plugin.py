@@ -3653,6 +3653,22 @@ class OnboardingTests(unittest.TestCase):
         for command in ("setup --check", "status --json", "doctor", "rollback --yes", "rebuild --session synthetic --apply --expected-head synthetic"):
             self.assertIsNotNone(parser.parse_args(command.split()))
 
+    def test_release_registration_and_preflight_accept_hermes_model_shorthand(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, _, _, _, ctx = self.fixture(directory)
+            engines = []
+            ctx.register_context_engine = engines.append
+            for value in ("", "synthetic-model", None, {"default": "synthetic-model", "context_length": 128000}):
+                config["model"] = value
+                with self.subTest(model=value), patch.object(engine_module, "read_config", return_value=config), \
+                        patch.object(engine_module, "home_path", return_value=Path(directory)):
+                    plugin.register(ctx)
+                    engine = engines[-1]
+                    self.assertEqual(engine.context_length, 128000 if isinstance(value, dict) else 16000)
+                    self.assertEqual(onboarding.preflight(ctx)["route"]["model"], "synthetic-model" if value else "auto")
+                    engine.update_model("selected", 64000)
+                    self.assertEqual(engine.context_length, 64000)
+
     def test_registration_uses_standard_context_and_host_owned_task(self):
         ctx = types.SimpleNamespace(llm=Summarizer())
         calls = []

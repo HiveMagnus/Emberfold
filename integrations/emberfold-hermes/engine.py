@@ -158,10 +158,20 @@ def window_limits(settings, context, output_reserve=None):
     return {"context_tokens": context, "max_input_tokens": limit, "trigger_tokens": trigger, "target_tokens": target}
 
 
+def source_model(config):
+    """Hermes permits model-name shorthand and starts Plugin Doctor with an empty name."""
+    model = config.get("model")
+    if isinstance(model, dict):
+        return model
+    if model is None or isinstance(model, str):
+        return {"default": model}
+    raise EmberfoldError("SETTINGS_INVALID: expected a model name or model configuration")
+
+
 def auxiliary_route(config):
     auxiliary = config.get("auxiliary", {})
     route = {**auxiliary.get("compression", {}), **auxiliary.get(TASK, {})}
-    model = config.get("model", {})
+    model = source_model(config)
     return {"provider": route.get("provider") or model.get("provider") or "auto",
             "model": route.get("model") or model.get("default") or model.get("model") or "auto",
             "base_url": route.get("base_url") or model.get("base_url") or "",
@@ -599,7 +609,7 @@ class EmberfoldEngine(ContextEngine):
         self.threshold_percent = self.settings["trigger_ratio"]
         self.protect_first_n = self.settings["protect_first_n"]
         self.protect_last_n = self.settings["protect_last_n"]
-        self.context_length = int(self.config.get("model", {}).get("context_length") or 16000)
+        self.context_length = int(source_model(self.config).get("context_length") or 16000)
         self.threshold_tokens = int(self.context_length * self.threshold_percent)
         self._target_hint = self._active_head = None
         self.last_prompt_tokens = self.last_completion_tokens = self.last_total_tokens = self.compression_count = 0
