@@ -395,7 +395,12 @@ def detail_index(envelope, sources):
                 transactions.append((terms, ids))
         else:
             pending.clear()
-    for terms, ids in transactions[-32:]:
+    # A citation can be just one result of a parallel call. Offer the whole
+    # transaction separately without silently expanding the hint's citations.
+    cited = {mid for _, ids in index.values() for mid in ids}
+    related = [(terms, ids) for terms, ids in transactions[:-32]
+               if cited.intersection(ids) and not cited.issuperset(ids)]
+    for terms, ids in [*related[-32:], *transactions[-32:]]:
         key = detail_key(checkpoint["namespace"], terms, ids)
         index.setdefault(key, (terms, ids))
     return index

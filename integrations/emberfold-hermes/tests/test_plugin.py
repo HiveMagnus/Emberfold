@@ -2105,6 +2105,25 @@ class EngineTests(unittest.TestCase):
         smaller["source_message_ids"].append("@detail:" + hints[-1]["detail_id"])
         self.assertEqual(engine_module.recall_hints(None, smaller, items, history), [])
 
+    def test_recall_hint_lists_companions_beyond_recent_transactions_without_expanding_citations(self):
+        sources = {}
+        for n in range(70):
+            calls = [{"id": f"{n}-{i}", "function": {"name": "read_file"}} for i in range(2)]
+            sources[f"request-{n}"] = {"role": "assistant", "tool_calls": calls}
+            for call in reversed(calls):
+                sources[call["id"]] = {"role": "tool", "tool_call_id": call["id"]}
+        head = {"namespace": "synthetic", "source_message_ids": list(sources)}
+        history = [{"id": mid, **row} for mid, row in sources.items()]
+        items = [{"text": "Observed.", "source_message_ids": [f"{n}-0"]} for n in range(35)]
+        hints = engine_module.recall_hints(None, head, items, history)
+        index = engine_module.detail_index({"checkpoint": head, "recall_hints": hints}, sources)
+        self.assertEqual(index[hints[-1]["detail_id"]][1], ["34-0"])
+        groups = [ids for _, ids in index.values() if len(ids) > 1]
+        self.assertEqual(len(groups), 64)
+        self.assertIn(["request-34", "34-1", "34-0"], groups)
+        self.assertIn(["request-69", "69-1", "69-0"], groups)
+        self.assertFalse(any("request-0" in group or "request-36" in group for group in groups))
+
     def test_recall_hint_legacy_directory_pairs_parallel_calls_and_limits_output(self):
         messages = self.tool_heavy_opening()
         messages[1]["reasoning_content"] = "Private reasoning"

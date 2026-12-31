@@ -267,7 +267,9 @@ and 64 KiB from the current conversation, never arbitrary files or URLs.
 Use `{"message_ids":["source-id"]}` for specific sources. For additional details,
 pass `{"detail_id":"0123456789ab"}` with an ID from the handoff, or use
 `{"list_details":true}` alone to list hints and up to 32 recently covered
-complete tool transactions of at most 32 messages each. Each inline row has
+complete tool transactions. If a hint cites only part of an older transaction,
+the list can also show up to 32 such transactions with their companion calls
+and results. Each transaction is limited to 32 messages. Each inline row has
 the form `[detail_id, keywords, positions]`. In the listing, the `at` positions
 start at 1 in the checkpoint's `source_message_ids`. The transaction list works
 on older checkpoints too. A detail lookup returns the unverified sources
