@@ -144,6 +144,16 @@ const prohibition = /\b(?:must not|never|do not|prohibited|forbidden)\b/iu;
 function requiredItem(item) {
     return item.kind === 'decision' || item.kind === 'canon' || prohibition.test(item.text);
 }
+/** A closed decision or established detail, as opposed to a rule or work that is still open. */
+function settledItem(item) {
+    return (item.kind === 'decision' || item.kind === 'canon') && item.epistemic_status !== 'unresolved' &&
+        !prohibition.test(item.text) && !unfinished.test(item.text);
+}
+/** How much of a summary its settled records use, as an estimate in tokens. */
+export function settledSize(summary) {
+    const items = summary.items.filter(settledItem);
+    return items.length ? tokenEstimate({ items }) : 0;
+}
 /** Keep the complete steps behind constraints, unfinished work and linked
  * evidence together. The caller can offer other steps to the summarizer. */
 export function requiredSources(items) {
@@ -156,8 +166,12 @@ export function requiredSources(items) {
  * Leave out whole groups, the least important first and the oldest first within a kind.
  * Linked records leave together so a settled item never looks open again. Recall still
  * returns the exact sources. Only separately reviewed wording changes are allowed.
+ *
+ * Settled records from earlier passes give way to new rules, corrections and unfinished work, but never to an
+ * observation. Without that, the first decisions of a long session fill the summary for good. Those that cite
+ * the user (`asked`) leave last.
  */
-export function makeRoom(previous, added, sources, budget) {
+export function makeRoom(previous, added, sources, budget, asked = new Set()) {
     const all = [...previous.items, ...added];
     const group = new Map(all.map(item => [item.id, item.id]));
     const root = (id) => { while (group.get(id) !== id)
@@ -173,11 +187,27 @@ export function makeRoom(previous, added, sources, budget) {
     for (const item of all)
         if (!targets.has(item.id))
             rank.set(root(item.id), Math.max(rank.get(root(item.id)) ?? 0, importance[item.kind]));
-    const groups = [...rank].sort((left, right) => left[1] - right[1]).map(([id]) => id);
     const required = new Set(all.filter(requiredItem).map(item => root(item.id)));
+    // Rules never leave, and neither does a new decision. An earlier group leaves early once every record that nothing
+    // has replaced or resolved is settled, and last of all while it is still open.
+    const earlier = new Set(required);
+    const open = new Set();
+    const fromUser = new Set();
+    for (const item of all) {
+        const id = root(item.id);
+        if (!previous.items.includes(item) || prohibition.test(item.text))
+            earlier.delete(id);
+        if (!targets.has(item.id) && item.kind !== 'observation' && !settledItem(item))
+            open.add(id);
+        if (item.source_message_ids.some(source => asked.has(source)))
+            fromUser.add(id);
+    }
+    const order = (id) => !earlier.has(id) ? rank.get(id) :
+        open.has(id) ? importance.correction + 0.5 : importance.canon + (fromUser.has(id) ? 0.5 : 0);
+    const groups = [...rank.keys()].sort((left, right) => order(left) - order(right));
     const removed = new Set();
     for (const id of required.size ? groups : groups.slice(0, -1)) {
-        if (required.has(id))
+        if (required.has(id) && !earlier.has(id))
             continue;
         removed.add(id);
         const keep = (item) => !removed.has(root(item.id));
@@ -185,6 +215,8 @@ export function makeRoom(previous, added, sources, budget) {
         const updates = added.filter(keep);
         const omitted = all.filter(item => !keep(item));
         const items = [...before.items, ...updates];
+        if (!items.length)
+            return null;
         if (fits(items, budget))
             return { summary: validateSummary({ items }, sources, previous), omitted };
         if (items.length > 64)
@@ -377,7 +409,7 @@ export function proposeEdits(text, previous) {
         invalid('no safe edits');
     return proposals.map(({ replacement: item }) => ({ id: item.id, original: byId.get(item.id).text, shorter: item.text }));
 }
-export function consolidate(review, changes, previous, added, sources, budget, fallback) {
+export function consolidate(review, changes, previous, added, sources, budget, fallback, asked = new Set()) {
     const { verified_ids } = Review.parse(JSON.parse(review));
     const verified = new Set(verified_ids);
     if (verified.size !== verified_ids.length || verified_ids.some(id => !changes.some(change => change.id === id)))
@@ -400,19 +432,19 @@ export function consolidate(review, changes, previous, added, sources, budget, f
     }
     if (!replaced.size || retainsAddition(fallback, added))
         return fallback;
-    return compactLabels(previous, added, sources, budget, fallback, replaced);
+    return compactLabels(previous, added, sources, budget, fallback, replaced, asked);
 }
 export function retainsAddition(room, added) {
     return !!room && added.some(item => !room.omitted.some(omitted => omitted.id === item.id));
 }
 /** A small edit can change many dependent links. Reclaim space from local labels
  * when otherwise no new evidence would survive, even if there's no time for review. */
-export function compactLabels(previous, added, sources, budget, fallback, replaced = new Map()) {
+export function compactLabels(previous, added, sources, budget, fallback, replaced = new Map(), asked = new Set()) {
     const items = rewriteLinks(previous.items, replaced, added, true);
     if (fits(items, budget))
         return { summary: validateSummary({ items }, sources, previous), omitted: [] };
     const prior = { items: items.slice(0, previous.items.length) };
-    const room = makeRoom(prior, items.slice(previous.items.length), sources, budget);
+    const room = makeRoom(prior, items.slice(previous.items.length), sources, budget, asked);
     // Do not trade an existing record for a new one when the original fit kept it.
     if (!room || (fallback && (!retainsAddition(room, added) ||
         room.omitted.some(item => !added.some(update => update.id === item.id)))))

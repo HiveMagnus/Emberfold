@@ -1653,7 +1653,7 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(protocol.EmberfoldError, "CHECKPOINT_HEAD_CHANGED"):
             self.engine.compress(active, current_tokens=24500)
 
-    def test_saturated_decisions_and_chains_keep_original_context(self):
+    def test_saturated_chains_keep_original_context_and_settled_decisions_give_way(self):
         for linked in [False, True]:
             messages = self.initial()
             kind = "correction" if linked else "decision"
@@ -1667,10 +1667,77 @@ class EngineTests(unittest.TestCase):
             self.at_trigger(active)
             new = self.addition(kind=kind, supersedes=["d63"] if linked else [])
             self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [new]})
-            self.assertEqual(self.engine.compress(active, current_tokens=self.engine.last_result["tokens"]), active)
-            self.assertIn("capacity", " ".join(self.engine.last_result["limitations"]))
+            output = self.engine.compress(active, current_tokens=self.engine.last_result["tokens"])
+            if linked:
+                self.assertEqual(output, active)
+                self.assertIn("capacity", " ".join(self.engine.last_result["limitations"]))
+            else:
+                # Without links, the oldest settled decision gives way. Its source stays covered and recallable.
+                items = engine_module.checkpoint_in(output)["summary"]["items"]
+                self.assertEqual([row["id"] for row in items], [f"d{i}" for i in range(1, 64)] + ["change"])
             self.database.active = []
             self.database.originals = []
+
+    def saturated(self, *prior):
+        """A session whose summary is full of the given records, with older finished exchanges still in the conversation."""
+        messages = self.initial()
+        records = [self.addition(historical_status="historical_unverified", **{"source_message_ids": ["assistant-0"], **row}) for row in prior]
+        size = len(engine_module.canonical({"items": records}).encode())
+        self.engine.settings["summary_max_tokens"] = (size + 2) // 3 + 64 + 20
+        self.llm.complete_structured = lambda **kw: self.structured_reply({"items": records})
+        active = self.adopt(self.engine.compress(messages, force=True))
+        active.extend(turns(100, 5))
+        self.database.commit(active)
+        self.at_trigger(active)
+        return active
+
+    def test_settled_decisions_give_way_oldest_first_and_rules_and_open_work_stay(self):
+        filler = " It was checked and recorded." * 6
+        active = self.saturated(
+            {"id": "asked", "kind": "decision", "text": "The user chose the blue cover." + filler, "source_message_ids": ["user-0"]},
+            {"id": "rule", "kind": "decision", "text": "Never publish the draft." + filler},
+            {"id": "open", "kind": "decision", "text": "The upload is still pending." + filler},
+            {"id": "first", "kind": "decision", "text": "Batch one rendered at 30 steps." + filler},
+            {"id": "second", "kind": "canon", "text": "Batch two rendered at 32 steps." + filler})
+        new = self.addition(kind="open_item", text="Batch three is still pending." + filler, epistemic_status="unresolved")
+        def reply(**kw):
+            if "items" not in kw["json_schema"]["properties"]:
+                return self.structured_reply({"edits": [{"id": "nothing", "text": "x"}]})
+            return self.structured_reply({"items": [new]})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active)
+        handoff = engine_module.handoff_in(output)
+        kept = [row["id"] for row in handoff["checkpoint"]["summary"]["items"]]
+        self.assertEqual(kept, ["asked", "rule", "open", "second", "change"])
+        # The record that left is offered as a recall hint, and its source is exact.
+        hinted = [mid for hint in handoff["recall_hints"] for mid in engine_module.hint_ids(handoff["checkpoint"], hint)]
+        self.assertIn("assistant-0", hinted)
+        self.adopt(output)
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["assistant-0"]}))
+        original = next(row for row in self.database.originals if row.get("message_uid") == "assistant-0")
+        self.assertEqual(recalled["messages"][0]["content"], original["content"])
+
+    def test_an_observation_never_displaces_a_settled_decision(self):
+        filler = " It was checked and recorded." * 6
+        active = self.saturated(*[{"id": f"d{i}", "kind": "decision", "text": f"Batch {i} rendered." + filler} for i in range(5)])
+        def reply(**kw):
+            # Records that can leave make the slow rewrite and review unnecessary.
+            self.assertIn("items", kw["json_schema"]["properties"])
+            return self.structured_reply({"items": [self.addition(text="A routine check passed." + filler * 2)]})
+        self.llm.complete_structured = reply
+        output = self.engine.compress(active)
+        self.assertNotIn("consolidation_calls", self.engine.last_result["summarizer_usage"])
+        self.assertEqual([row["id"] for row in engine_module.checkpoint_in(output)["summary"]["items"]], [f"d{i}" for i in range(5)])
+
+    def test_a_weak_pass_waits_for_growth_and_a_strong_one_continues(self):
+        limits = {"max_input_tokens": 384000, "trigger_tokens": 235930, "target_tokens": 196607}
+        for before, tokens, goal, retry in ((238572, 236800, {}, True), (384236, 239762, {"goal": 1}, False), (238539, 214000, {}, False)):
+            self.engine._prepared_goal, self.engine._retry_above = {"goal": 1}, 0
+            if before - tokens >= (tokens - limits["target_tokens"]) / 2:
+                goal = {"goal": 1}
+            self.engine._pace(before, tokens, limits)
+            self.assertEqual(self.engine._prepared_goal, goal)
+            self.assertEqual(self.engine._retry_above > tokens, retry)
 
     def test_incremental_reuses_bodies_and_restores_source_ids(self):
         active, prior = self.structured_history()
