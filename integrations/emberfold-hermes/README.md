@@ -183,8 +183,17 @@ and reports the limit. Exact protections remain separate from summary wording.
 
 A large pass runs in portions, oldest first. Each portion ends with a complete checkpoint.
 If a later one fails or the time runs short, the pass keeps what it has and the remaining
-messages stay in the conversation. The shorter wording is requested at most once per pass.
-All calls share the operation deadline.
+messages stay in the conversation. At 95% of the summary budget, a pass that
+already fits the context window starts with a smaller portion. An oversized
+finished exchange can give up complete tool steps while its request and final
+answer stay in the conversation.
+
+The worker normally saves the one reviewed rewrite for the final portion.
+If an earlier portion would fail or omit every addition, it can use that
+rewrite instead. The worker can also shorten checkpoint-local item IDs
+without rewriting prose. It reserves all previous and incoming IDs, remaps
+dependent links, and preserves original message IDs. A proposed edit cannot remove the explicit prohibition that
+protects a record from omission. All calls share the operation deadline.
 The summarizer usage in the last successful result includes counts of incremental,
 consolidation and review calls when used.
 

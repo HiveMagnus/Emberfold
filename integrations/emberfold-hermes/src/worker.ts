@@ -1,5 +1,5 @@
 import { additions, additionsContract, consolidate, consolidation, editInstructions, editsContract,
-  fits, makeRoom, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
+  fits, makeRoom, compactLabels, retainsAddition, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { prepareContext, rebuildCheckpoint, checkpointDigest, validateCheckpoint, validateSummary, canonical, sha256, tokenEstimate,
@@ -180,6 +180,10 @@ const LongTurnTarget = 0.82;
 const WholeExchangeSlack = 0.017;
 /** What one more source ID costs in the checkpoint, in bytes of ordinary text. */
 const SourceIdBytes = 80;
+/** A nearly full checkpoint may only have room for a single new fact after review. */
+function nearlyFull(request: PrepareRequest): boolean {
+  return !!request.checkpoint && tokenEstimate(request.checkpoint.summary) >= request.policy.summary_max_tokens * 0.95;
+}
 
 type Exchange = PrepareRequest['exchanges'][number];
 type Group = z.infer<typeof EnvelopeSchema>['groups'][number];
@@ -264,10 +268,15 @@ function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reaso
       missing -= size(step);
     }
   };
+  const startSmall = preflight.fits && nearlyFull(request);
   const takeExchange = (exchange: Exchange, split: boolean): void => {
     if (missing <= 0) return;
     const steps = groupByFirst.get(exchange.message_ids[0]!)?.steps ?? [];
     const whole = size(exchange.message_ids);
+    // Keep its request and final answer in the conversation while processing the
+    // oldest large exchange in complete steps. A hard overflow still needs a full pass.
+    if (startSmall && !parts.length && steps.length > 1 && whole > summarizerInput * bytesPerToken)
+      return takeSteps(steps);
     // Steps let a very long exchange give up only what is needed.
     if (split && steps.length && whole > missing + threshold * WholeExchangeSlack * bytesPerToken && steps.reduce((sum, step) => sum + size(step), 0) >= missing) return takeSteps(steps);
     parts.push(exchange.message_ids);
@@ -311,10 +320,13 @@ function portions(request: PrepareRequest, parts: string[][]): string[][][] {
       (calls ?? []).reduce((total, call) => total + 80 + Math.min(320, call.function.arguments.length), 0);
   }, 0) / 3;
   const result: string[][][] = [];
+  // Only the opening portion needs to establish a checkpoint before a later
+  // portion can run out of space. Never split a call from its results.
+  const openingRoom = nearlyFull(request) ? Math.min(room, 1000) : room;
   let used = Infinity;
   for (const part of parts) {
     const size = cost(part);
-    if (used + size > room) { result.push([]); used = 0; }
+    if (used + size > (result.length === 1 ? openingRoom : room)) { result.push([]); used = 0; }
     result.at(-1)!.push(part);
     used += size;
   }
@@ -479,8 +491,8 @@ async function main(): Promise<void> {
   let served: { provider: string; model: string } | null = null;
   let receivedSummary = false;
   const omissions = new Map<string, number>();
-  const fit = (previous: Summary, added: Summary['items']): Summary => {
-    const room = makeRoom(previous, added, seenSources, summaryBudget);
+  let triedConsolidation = false;
+  const fit = (room: ReturnType<typeof makeRoom>): Summary => {
     if (!room) throw new Error('SUMMARY_CAPACITY: no safe group can be omitted');
     for (const item of room.omitted) omissions.set(item.kind, (omissions.get(item.kind) ?? 0) + 1);
     return room.summary;
@@ -616,22 +628,26 @@ async function main(): Promise<void> {
         if (fits(items, summaryBudget)) return finish(validateSummary({ items }, seenSources, batch.previous));
         const packed = packObservations(batch.previous, added, seenSources, summaryBudget);
         if (packed) return finish(packed);
-        // Prefer shorter wording over fewer records. Allow one bounded rewrite of prior prose, with no access to change
-        // new items or assign links. Its two calls run at most once per pass, because the user waits for them.
-        if (items.length <= 64 && !clock.more && clock.roomFor(2)) {
+        let room = makeRoom(batch.previous, added, seenSources, summaryBudget);
+        if (items.length <= 64 && !retainsAddition(room, added))
+          room = compactLabels(batch.previous, added, seenSources, summaryBudget, room);
+        // Reserve the single review for the last portion unless an earlier one
+        // would fail or omit every new item.
+        if (!triedConsolidation && items.length <= 64 && (!clock.more || !retainsAddition(room, added)) && clock.roomFor(2)) {
+          triedConsolidation = true;
           try {
             const edits = await boundedCall(editInstructions, consolidation(batch.previous, added, summaryBudget),
               editsContract, input.output_tokens, 'consolidation');
             const changes = proposeEdits(edits, batch.previous);
             const review = await boundedCall(reviewInstructions, { changes }, reviewContract, input.output_tokens, 'review');
-            return finish(consolidate(review, changes, batch.previous, added, seenSources, summaryBudget));
+            room = consolidate(review, changes, batch.previous, added, seenSources, summaryBudget, room);
           } catch (error) {
             const rejected = error instanceof SyntaxError || error instanceof z.ZodError || error instanceof Error && error.message.startsWith('INVALID_SUMMARY:');
             if (!rejected) throw error;
           }
         }
         // A full summary must not end compaction for the rest of the conversation.
-        return finish(fit(batch.previous, added));
+        return finish(fit(room));
       }
       const result = { text: await generate(messages, summaryContract(), input.output_tokens, 'full') };
       try {
@@ -651,7 +667,7 @@ async function main(): Promise<void> {
           repairedSummaryItems += malformed + restored.items.length - valid.items.length;
         }
         if (tokenEstimate(valid) <= summaryBudget) return finish(valid);
-        return finish(fit({ items: [] }, valid.items));
+        return finish(fit(makeRoom({ items: [] }, valid.items, seenSources, summaryBudget)));
       } catch (error) {
         if (error instanceof Error && error.message.startsWith('SUMMARY_CAPACITY:')) throw error;
         return reject('full', error, result.text);

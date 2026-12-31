@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Hermes can process a large exchange in smaller steps when a nearly full
+  checkpoint blocks compaction. An early portion can use the existing reviewed
+  rewrite, with shorter local item IDs and whole-group omissions if necessary.
+  Original citations and protected relationships remain intact.
+
 ## Hermes Plugin 0.4.0
 
 - Use `emberfold_recall` with `uncertain_effects: true` to locate marked tool
