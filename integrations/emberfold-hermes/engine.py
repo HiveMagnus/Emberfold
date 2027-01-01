@@ -815,7 +815,8 @@ class EmberfoldEngine(ContextEngine):
             background.give_way(str(self.home), None)
 
     def observe_provider_request(self, request=None, session_id="", **kwargs):
-        background.give_way(str(self.home), session_id)
+        # Hermes reviews a finished turn in a fork with the same session ID. That does not make the job obsolete.
+        background.give_way(str(self.home), None)
         if self.config.get("context", {}).get("engine") != "emberfold" or not isinstance(request, dict):
             return None
         tools = request.get("tools", [])
@@ -964,6 +965,8 @@ class EmberfoldEngine(ContextEngine):
                     raise EmberfoldError("POLICY_CHANGED: rebuild explicitly from originals")
                 self._verify_policy(checkpoint, self._policy())
                 self._active_head = checkpoint["checkpoint_sha256"]
+                if (prepared := self._read_prepared()) and prepared["head"] != self._active_head:
+                    self._prepared_path().unlink(missing_ok=True)
                 head_path = data_path(self.home) / (digest(self.namespace) + ".head.json")
                 if "trigger_percent" in self.settings:
                     self._target_hint = self._read_target_hint(head_path)
@@ -1494,36 +1497,56 @@ class EmberfoldEngine(ContextEngine):
             if time.time() - path.stat().st_mtime > PREPARED_DAYS * 86400:
                 path.unlink(missing_ok=True)
         active = self._conversation()
-        self.namespace = self._namespace(checkpoint_in(active))
+        head = checkpoint_in(active)
+        self.namespace = self._namespace(head)
         if (data_path(self.home) / (digest(self.namespace) + ".rebuild.json")).exists() or self._listed:
             return
-        request, _, _, pending, reasoning, plan = self._prepare(messages, False, active=active)
-        handoff, state = plan.pop("handoff"), plan.pop("state")
-        if state["converted"]:
+        request, live, _, pending, reasoning, plan = self._prepare(messages, False, active=active)
+        if plan["state"]["converted"]:
             return  # The first compaction in the current format needs no summary.
         # The conversation grows until the trigger. Free that much more, so that it then lands on the configured target.
         window = plan["window"]
-        grows = max(0, window["trigger"] - tokens)
-        plan["window"] = {**window, "target": max(window["target"] - grows, window["target"] * 7 // 10), "continuing": True}
+        target = max(window["target"] - max(0, window["trigger"] - tokens), window["target"] * 7 // 10)
+        rows = {message["id"]: message for message in [*request["history"], *request["current"]]}
+        prepared_for, known = self._prepared_for(request), set((request["checkpoint"] or {}).get("source_message_ids", []))
+        previous, base = self._fitting_prepared(request, pending), None
+        if previous:
+            if tokens - previous["freed"] <= target:
+                return
+            # An earlier job was interrupted. Go on as if the conversation already carried what it finished.
+            base = previous["result"]["candidate_checkpoint"]
+            record = {**self._record({"version": 1, "checkpoint": base, "rebuild_from": None,
+                                      "adapter_policy_sha256": checkpoint_settings_digest(self.settings)}, []), "message_uid": "emberfold-prepared"}
+            active = [record, *(message for message in live if message.get("message_uid") not in previous["sources"])]
+            request, _, _, pending, reasoning, plan = self._prepare(active, False, active=active, listed=True)
+            plan["listed"] = False
+        handoff = plan.pop("handoff")
+        del plan["state"]
+        plan["window"] = {**window, "target": target, "continuing": True}
         result = self._run("prepare", request, reasoning=reasoning, handoff=handoff, plan=plan)
         candidate = result.get("candidate_checkpoint")
         if not candidate:
             return
-        known = set((request["checkpoint"] or {}).get("source_message_ids", []))
-        sources = {message["id"]: digest(message) for message in [*request["history"], *request["current"]]
-                   if message["id"] in set(candidate["source_message_ids"]) - known}
         freed = (result.get("tokens_before") or 0) - result["tokens"]["input_tokens"]
-        if set(sources) & set(pending) or freed < window["trigger"] * 0.03:
+        if base:
+            # The checkpoint in between was never published, so this one takes its place.
+            body = {**candidate, "parent_id": base["parent_id"], "generation": base["generation"]}
+            del body["checkpoint_sha256"]
+            candidate = result["candidate_checkpoint"] = {**body, "checkpoint_sha256": digest(body)}
+            result["omitted_observations"] = [*previous["result"].get("omitted_observations", []), *result.get("omitted_observations", [])]
+            freed += previous["freed"]
+        covered = set(candidate["source_message_ids"])
+        sources = {identity: digest(message) for identity, message in rows.items() if identity in covered - known}
+        if covered - set(rows) or set(sources) & set(pending) or freed <= (previous["freed"] if previous else 0):
             return
-        prepared_for = self._prepared_for(request)
-        previous = self._read_prepared()
-        if previous and previous["for"] == prepared_for and len(previous["sources"]) >= len(sources):
-            return
-        private_json(self._prepared_path(), {"version": 1, "for": prepared_for, "sources": sources, "seconds": round(time.monotonic() - started, 1),
-            "usage": self._summary_usage, "token_limitations": sorted(self._token_limitations),
+        seconds = round(time.monotonic() - started + (previous["seconds"] if previous else 0), 1)
+        calls = self._summary_usage["calls"] + (previous["calls"] if previous else 0)
+        private_json(self._prepared_path(), {
+            "version": 1, "head": head and head["checkpoint_sha256"], "for": prepared_for, "sources": sources, "freed": freed,
+            "seconds": seconds, "calls": calls, "token_limitations": sorted(self._token_limitations),
             "result": {key: result[key] for key in ("candidate_checkpoint", "omitted_observations", "limitations", "protected_spans_verified", "tokens")
                        if key in result}})
-        logger.info("Emberfold prepared the next compaction (%d messages, %.0f s)", len(sources), time.monotonic() - started)
+        logger.info("Emberfold prepared the next compaction (%d messages, %d tokens, %.0f s)", len(sources), freed, seconds)
 
     def _read_prepared(self):
         try:
@@ -1532,23 +1555,31 @@ class EmberfoldEngine(ContextEngine):
             return None
         return prepared if isinstance(prepared, dict) and prepared.get("version") == 1 else None
 
-    def _take_prepared(self, messages, request, pending, reasoning):
-        """A result prepared between turns, if every message it covers is still the same. Otherwise this pass does the work."""
+    def _fitting_prepared(self, request, pending):
+        """What was prepared between turns, if every message it covers is still the same and none of them has to stay."""
         prepared = self._read_prepared()
         if not prepared:
             return None
         rows = {message["id"]: message for message in [*request["history"], *request["current"]]}
-        newest = [identity for identity in rows][-max(self.protect_last_n, 1):]
-        sources = prepared["sources"]
-        if (prepared["for"] != self._prepared_for(request) or set(sources) & {*pending, *newest}
-                or any(identity not in rows or digest(rows[identity]) != sha for identity, sha in sources.items())):
-            self._prepared_path().unlink(missing_ok=True)
+        newest, sources = [*rows][-max(self.protect_last_n, 1):], prepared["sources"]
+        if (prepared["for"] == self._prepared_for(request) and not set(sources) & {*pending, *newest}
+                and all(identity in rows and digest(rows[identity]) == sha for identity, sha in sources.items())):
+            return prepared
+        self._prepared_path().unlink(missing_ok=True)
+        return None
+
+    def _take_prepared(self, messages, request, pending, reasoning, target):
+        """A prepared result in the form of a finished pass. None when this pass has to do the work itself."""
+        prepared = self._fitting_prepared(request, pending)
+        if not prepared:
             return None
         counted, budget = self._count_rendered(messages, request, reasoning), request["budget"]
+        if prepared["freed"] * 2 < counted["tokens"] - target:
+            return None  # An interrupted job finished too little. Another pass would have to follow at once.
         self._token_limitations.update(prepared["token_limitations"])
         return {**prepared["result"], "tokens_before": counted["tokens"], "tokens": {**prepared["result"]["tokens"], "method": counted["method"],
             "max_input_tokens": budget["context_tokens"] - budget["output_reserve_tokens"] - budget["safety_tokens"]},
-            "prepared": {"seconds": prepared["seconds"], "usage": prepared["usage"]}}
+            "prepared": {"seconds": prepared["seconds"], "calls": prepared["calls"]}}
 
     def _check_publication(self, previous, candidate, live, stored_protections):
         if load_protections(self.home, self.namespace) != stored_protections:
@@ -1796,8 +1827,9 @@ class EmberfoldEngine(ContextEngine):
                     return self._relist_unsummarized(messages, [*systems, *[copy.deepcopy(pending.get(message_id(message), message)) for message in live]],
                                                      request, state, bool(reasoning), limit)
                 relisted = None
-                if not (force or bypass_cooldown or host_overflow or intent or plan["listed"] or state["converted"] or focus_topic):
-                    prepared = self._take_prepared(messages, request, pending, bool(reasoning))
+                if not (force or bypass_cooldown or host_overflow or intent or plan["listed"] or state["converted"] or focus_topic
+                        or "window" not in plan):
+                    prepared = self._take_prepared(messages, request, pending, bool(reasoning), plan["window"]["target"])
                 try:
                     result = prepared or self._run("rebuild" if intent else "prepare", request, reasoning=reasoning,
                                                    handoff=handoff, plan={**plan, "check_replay": probe})

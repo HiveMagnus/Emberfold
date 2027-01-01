@@ -4228,19 +4228,24 @@ class PreparedTests(unittest.TestCase):
         def protection(active=True, cancel_check=None, cancel_event=None):
             local.cancel = cancel_event
             yield
+
+        @contextlib.contextmanager
+        def progress(hook):
+            local.streams = callable(hook)
+            yield
         complete = self.llm.complete
 
         def cancellable(**kwargs):
             # From the chosen call on, the model is slow and only a cancellation ends the request.
             if self.hold is not None and self.llm.calls >= self.hold and getattr(local, "cancel", None):
                 self.holding.set()
-                while not local.cancel.is_set():
+                while not (local.cancel.is_set() and getattr(local, "streams", False)):
                     time.sleep(0.005)
                 raise Cancelled()
             return complete(**kwargs)
         self.llm.complete = cancellable
         auxiliary = types.ModuleType("agent.auxiliary_client")
-        auxiliary.aux_interrupt_protection = protection
+        auxiliary.aux_interrupt_protection, auxiliary.aux_progress_hook = protection, progress
         for patcher in (patch.dict(sys.modules, {"agent.auxiliary_client": auxiliary}), patch.object(background, "QUIET_SECONDS", 0.02),
                         patch.object(background, "POLL_SECONDS", 0.02)):
             patcher.start()
@@ -4298,10 +4303,12 @@ class PreparedTests(unittest.TestCase):
             result = self.engine.last_result
             self.assertEqual((result["method"], result["summarizer_usage"]["calls"]), ("prepared_ahead", 0))
             self.assertTrue(result["target_reached"], result)
-            self.assertGreater(result["prepared"]["usage"]["calls"], 0)
+            self.assertGreater(result["prepared"]["calls"], 0)
             kept = [message["message_uid"] for message in output if not message.get("_compressed_summary")]
             self.assertEqual(kept[-4:], [message["message_uid"] for message in view][-4:])
+            self.assertEqual(len(self.prepared()), 1)
             self.commit(output)
+            self.assertEqual(self.prepared(), [])
             self.assert_recallable(self.covered())
             self.assertEqual({*self.covered(), *kept}, {row["message_uid"] for row in self.database.originals if not row.get("_compressed_summary")})
             # The new checkpoint makes the used result obsolete.
@@ -4375,12 +4382,16 @@ class PreparedTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(self.jobs(), [])
         part, = self.prepared()
+        self.assertGreater(len(part["sources"]), 0)
         self.hold = None
+        self.idle(view)
+        whole, = self.prepared()
+        self.assertLess(set(part["sources"]), set(whole["sources"]))
         calls = self.llm.calls
         _, output = self.compact()
         self.assertEqual((self.llm.calls, self.engine.last_result["method"]), (calls, "prepared_ahead"))
         self.commit(output)
-        self.assertLessEqual(set(part["sources"]), set(self.covered()))
+        self.assertLessEqual(set(whole["sources"]), set(self.covered()))
         self.assert_recallable(self.covered())
 
     def test_a_job_stopped_in_its_first_portion_leaves_nothing_behind(self):
@@ -4388,14 +4399,14 @@ class PreparedTests(unittest.TestCase):
         self.engine.on_turn_complete(self.talk(0.9))
         self.assertTrue(self.holding.wait(20))
         job, = self.jobs()
-        self.engine.observe_provider_request(session_id="session-1", request={"tools": []})
+        self.engine.observe_turn_start(session_id="session-1")
         job.thread.join(20)
         self.assertEqual(self.prepared(), [])
         self.hold = None
         self.compact()
 
     def test_a_compaction_stops_the_job_and_continues_from_its_result(self):
-        self.hold = 2
+        self.hold = 3
         self.engine.on_turn_complete(self.talk(0.9))
         self.assertTrue(self.holding.wait(20))
         calls = self.llm.calls
@@ -4435,6 +4446,16 @@ class PreparedTests(unittest.TestCase):
         self.engine.observe_auxiliary_call(aux_task="title_generation")
         self.settle()
         self.assertEqual(len(self.prepared()), 1)
+        # Hermes reviews a finished turn in a fork of the same session.
+        next(engine_module.data_path(self.home).glob("*.prepared.json")).unlink()
+        self.hold = self.llm.calls
+        self.holding.clear()
+        self.engine.on_turn_complete(self.talk(0.95))
+        self.assertTrue(self.holding.wait(20))
+        self.hold = None
+        self.engine.observe_provider_request(session_id="session-1", request={"tools": []})
+        self.assertFalse(self.jobs()[0].over.is_set())
+        self.settle()
 
     def test_no_job_starts_without_need_or_without_a_way_to_cancel(self):
         view = self.talk(0.9)
@@ -4458,21 +4479,45 @@ class PreparedTests(unittest.TestCase):
         self.assertEqual(len(self.jobs()), 1)
         self.settle()
 
-    def test_a_better_result_is_kept_and_an_old_one_is_removed(self):
-        self.idle(self.talk(0.9))
-        whole, = self.prepared()
-        self.hold = self.llm.calls + 1
-        self.holding.clear()
-        self.engine.on_turn_complete(self.talk(0.95))
-        self.assertTrue(self.holding.wait(20))
-        self.engine.observe_turn_start(session_id="session-1")
-        self.settle()
-        self.assertEqual(self.prepared(), [whole])
+    def test_interrupted_jobs_continue_where_the_last_one_stopped(self):
+        view = self.talk(0.95)
+        sizes = []
+        for _ in range(12):
+            # Every quiet moment is long enough for two model calls only.
+            self.hold = self.llm.calls + 2
+            self.holding.clear()
+            self.engine.on_turn_complete(view)
+            while self.jobs() and not self.holding.wait(0.01):
+                pass
+            self.engine.observe_turn_start(session_id="session-1")
+            self.settle()
+            sizes.append(len(self.prepared()[0]["sources"]) if self.prepared() else 0)
+            if len(sizes) > 1 and sizes[-1] == sizes[-2] and not self.holding.is_set():
+                break
+        self.assertGreater(len(set(sizes)), 1, sizes)
+        self.assertEqual(sizes, sorted(sizes))
         self.hold = None
+        generation = (self.head(self.database.active) or {}).get("generation", 0)
+        calls = self.llm.calls
+        _, output = self.compact()
+        self.assertEqual((self.llm.calls, self.engine.last_result["method"]), (calls, "prepared_ahead"))
+        self.assertLess(self.engine.last_result["tokens"], 12000 * 0.95)
+        self.commit(output)
+        self.assertEqual(self.head(self.database.active)["generation"], generation + 1)
+        self.assert_recallable(self.covered())
+
+    def test_too_small_a_result_is_not_used_and_an_old_one_is_removed(self):
+        self.idle(self.talk(0.9))
+        path, = engine_module.data_path(self.home).glob("*.prepared.json")
+        engine_module.private_json(path, {**json.loads(path.read_text()), "freed": 100})
         stale = engine_module.data_path(self.home) / "other.prepared.json"
         stale.write_text("{}")
         os.utime(stale, (1, 1))
-        self.idle(self.talk(0.95))
+        calls = self.llm.calls
+        _, output = self.compact()
+        self.assertGreater(self.llm.calls, calls)
+        self.commit(output)
+        self.idle(self.talk(0.9))
         self.assertFalse(stale.exists())
 
     def test_server_load_reads_llama_cpp_metrics(self):

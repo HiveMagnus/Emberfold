@@ -5,6 +5,7 @@ import re
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 QUIET_SECONDS = 5  # A quick follow-up message should not meet a summary that has only just begun.
@@ -31,10 +32,17 @@ def server_load(url, opener=None):
 def cancellable():
     """Hermes's own way to abort an auxiliary model call. Without it a job could not give the model back."""
     try:
-        from agent.auxiliary_client import aux_interrupt_protection
-        return aux_interrupt_protection
+        from agent.auxiliary_client import aux_interrupt_protection, aux_progress_hook
     except ImportError:
         return None
+
+    @contextmanager
+    def protection(job):
+        # Hermes streams a call only for a caller that follows its progress, and only a streamed call ends early.
+        # A cancelled plain request would keep the model busy until its answer is complete.
+        with aux_interrupt_protection(cancel_event=job), aux_progress_hook(lambda: None):
+            yield
+    return protection
 
 
 class Job:
@@ -53,17 +61,17 @@ class Job:
     def free(self):
         """Checked before each model call. Another request that is running has priority."""
         load = self.load()
+        if load and sum(load) > 0 and not self.is_set():
+            time.sleep(POLL_SECONDS)  # The server may still be closing this job's previous request.
+            load = self.load()
         if load and sum(load) > 0:
             self.paused.set()
         return not self.is_set()
 
     def _watch(self, done):
         while not done.wait(POLL_SECONDS):
-            load = self.load()
-            if load is None:
-                return
             # The model works on this job's own request. A waiting one belongs to someone else.
-            if load[1] > 0:
+            if (load := self.load()) and load[1] > 0:
                 self.paused.set()
 
     def _run(self):
@@ -82,7 +90,7 @@ class Job:
                 done = threading.Event()
                 threading.Thread(target=self._watch, args=(done,), name="emberfold-watch", daemon=True).start()
                 try:
-                    with protection(cancel_event=self):
+                    with protection(self):
                         self.work(self)
                 except Exception:
                     if not self.is_set():

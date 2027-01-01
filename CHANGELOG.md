@@ -1,5 +1,13 @@
 # Changelog
 
+## Hermes Plugin 0.7.0
+
+- The next compaction is prepared between turns. After a reply near the trigger, Emberfold writes the next summary while nobody waits for it and leaves the conversation as it is. The compaction at the trigger then only has to check and publish it. If the prepared result is missing, out of date or too small, the pass summarizes as before.
+- A new message takes the model back at once. Other model work in Hermes, and waiting requests that a llama.cpp server reports, interrupt the preparation too. Finished portions are kept, and the next quiet moment continues from them.
+- This follows Hermes's own switch, `compression.prepare_ahead`, which is on by default. It needs percentage limits and a Hermes version that can cancel an auxiliary model call.
+- A llama.cpp server with one slot should have room for the conversation and the summary requests in its prompt cache. See [preparing between turns](integrations/emberfold-hermes/README.md#preparing-between-turns).
+- The limits, the checkpoint and handoff formats and the core (0.11.3) are unchanged. Version 0.6.0 can read sessions compacted by 0.7.0.
+
 ## Hermes Plugin 0.6.0
 
 - A conversation can be compacted without end. The handoff used to list the ID of every message it ever covered. In a long session that list became the largest part of the context and grew with each pass. The handoff now carries a count and a digest instead, and its size no longer depends on the length of the conversation.
