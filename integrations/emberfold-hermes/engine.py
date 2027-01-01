@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.error
 import urllib.request
 import uuid
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -125,7 +125,7 @@ def settings_from(config):
     settings = config.get("plugins", {}).get("entries", {}).get(PLUGIN, {}).get("settings", {})
     allowed = {"profile", "trigger_percent", "target_percent", "trigger_ratio", "recent_exchanges", "protect_first_n", "protect_last_n", "summary_max_tokens",
                "summarizer_input_tokens", "summarizer_output_tokens", "max_passes", "output_reserve_tokens", "safety_tokens",
-               "timeout_seconds", "require_measured_tokens", "tokenizer_url"}
+               "timeout_seconds", "require_measured_tokens", "tokenizer_url", "prepare_ahead"}
     if not isinstance(settings, dict) or set(settings) - allowed:
         raise EmberfoldError("SETTINGS_INVALID: unknown Emberfold settings")
     compression = config.get("compression", {})
@@ -145,7 +145,9 @@ def settings_from(config):
             raise EmberfoldError("SETTINGS_INVALID: expected integer percentages 0 < target_percent < trigger_percent <= 100")
     if result["profile"] not in {"general", "creative", "reflective"} or not 0.1 <= result["trigger_ratio"] <= 1:
         raise EmberfoldError("SETTINGS_INVALID")
-    for key in set(result) - {"profile", "trigger_ratio", "require_measured_tokens", "tokenizer_url"}:
+    if not isinstance(result.get("prepare_ahead", False), bool):
+        raise EmberfoldError("SETTINGS_INVALID: prepare_ahead must be true or false")
+    for key in set(result) - {"profile", "trigger_ratio", "require_measured_tokens", "tokenizer_url", "prepare_ahead"}:
         if type(result[key]) is not int or result[key] < 0 or result[key] > 1000000:
             raise EmberfoldError("SETTINGS_INVALID: invalid numeric setting")
     if not 1 <= result["timeout_seconds"] <= 600 or not 1 <= result["max_passes"] <= 256:
@@ -158,9 +160,9 @@ def settings_from(config):
 
 
 def checkpoint_settings_digest(settings):
-    # The percentages schedule passes independently of the evidence policy.
+    # These settings schedule passes independently of the evidence policy.
     # Preserve every field in the original adapter policy digest.
-    return digest({k: v for k, v in settings.items() if k not in {"trigger_percent", "target_percent"}})
+    return digest({k: v for k, v in settings.items() if k not in {"trigger_percent", "target_percent", "prepare_ahead"}})
 
 
 def window_limits(settings, context, output_reserve=None):
@@ -670,6 +672,7 @@ class EmberfoldEngine(ContextEngine):
         self._token_limitations = set()
         self._lock = threading.RLock()
         self._job = None
+        self._platform = ""
         self._apply_window()
 
     def _apply_window(self):
@@ -808,15 +811,19 @@ class EmberfoldEngine(ContextEngine):
                     _requests.pop(next(iter(_requests)))
 
     def observe_turn_start(self, session_id="", **kwargs):
-        background.give_way(str(self.home), session_id)
+        background.turn((str(self.home), session_id), True)
+        background.give_way((str(self.home), session_id))
+
+    def observe_turn_end(self, session_id="", **kwargs):
+        background.turn((str(self.home), session_id), False)
 
     def observe_auxiliary_call(self, aux_task="", session_id="", **kwargs):
         if aux_task != TASK:
-            background.give_way(str(self.home), None)
+            background.give_way()
 
     def observe_provider_request(self, request=None, session_id="", **kwargs):
         # Hermes reviews a finished turn in a fork with the same session ID. That does not make the job obsolete.
-        background.give_way(str(self.home), None)
+        background.give_way()
         if self.config.get("context", {}).get("engine") != "emberfold" or not isinstance(request, dict):
             return None
         tools = request.get("tools", [])
@@ -951,6 +958,7 @@ class EmberfoldEngine(ContextEngine):
             if session_db is not None:
                 self.database = session_db
             self.session_id = session_id
+            self._platform = str(kwargs.get("platform") or self._platform)
             self.conversation_id = kwargs.get("conversation_id") or self.conversation_id
             if not session_id:
                 return
@@ -967,6 +975,10 @@ class EmberfoldEngine(ContextEngine):
                 self._active_head = checkpoint["checkpoint_sha256"]
                 if (prepared := self._read_prepared()) and prepared["head"] != self._active_head:
                     self._prepared_path().unlink(missing_ok=True)
+                for path in data_path(self.home).glob("*.prepared.json"):
+                    with suppress(OSError):  # Another process may remove it first.
+                        if time.time() - path.stat().st_mtime > PREPARED_DAYS * 86400:
+                            path.unlink()
                 head_path = data_path(self.home) / (digest(self.namespace) + ".head.json")
                 if "trigger_percent" in self.settings:
                     self._target_hint = self._read_target_hint(head_path)
@@ -990,10 +1002,14 @@ class EmberfoldEngine(ContextEngine):
             "window": self._apply_window(), "continuing_to_target": self._continuing(self._active_head)})
 
     def on_session_end(self, session_id, messages):
-        return None
+        background.stop((str(self.home), session_id))
 
     def on_session_reset(self):
         super().on_session_reset()
+        if self.session_id:
+            background.stop((str(self.home), self.session_id), drop=True)
+        if self.namespace:
+            self._prepared_path().unlink(missing_ok=True)
         self._active_head = self._target_hint = None
         self.awaiting_real_usage_after_compression = self._verify_compaction_cleared_threshold = False
         self._last_compression_made_progress = False
@@ -1462,6 +1478,9 @@ class EmberfoldEngine(ContextEngine):
         if (not limits or not self._has_store or not self.session_id or not self.llm or meta.get("interrupted") or meta.get("failed")
                 or self.config.get("context", {}).get("engine") != "emberfold" or not self._prepares_ahead()):
             return
+        background.turn((str(self.home), self.session_id), False)
+        if self._platform in {"cron", "subagent"}:
+            return  # Their sessions end with this turn.
         tokens = self.last_prompt_tokens + self.last_completion_tokens
         if tokens < limits["trigger_tokens"] * PREPARE_FROM:
             return
@@ -1473,11 +1492,20 @@ class EmberfoldEngine(ContextEngine):
         route = auxiliary_route(self.config)["base_url"]
         known = url and tokenizer_transport_allowed(url, route) and route.rstrip("/").removesuffix("/v1") == url.rstrip("/").removesuffix("/v1")
         opener = urllib.request.build_opener(NoRedirect())
-        background.start((str(self.home), self.session_id), lambda job: ahead._prepare_ahead(messages, tokens, job),
-                         lambda: background.server_load(url, opener) if known else None)
+
+        def work(job):
+            # Its summary requests can push the conversation out of the prompt cache of such a server, and the next
+            # message would then wait longer than before. The operator has to make room and turn this on.
+            if "prepare_ahead" not in self.settings and known and background.single_slot(url, opener):
+                logger.info("Emberfold does not prepare compactions on a llama.cpp server with one slot unless prepare_ahead is set")
+                return
+            ahead._prepare_ahead(messages, tokens, job)
+        background.start((str(self.home), self.session_id), work, lambda: background.server_load(url, opener) if known else None)
 
     def _prepares_ahead(self):
-        """Hermes's own switch for the same feature of its built-in compressor."""
+        """The plugin's own setting, or else Hermes's switch for the same feature of its built-in compressor."""
+        if "prepare_ahead" in self.settings:
+            return self.settings["prepare_ahead"]
         value = self.config.get("compression", {}).get("prepare_ahead", True)
         return value if isinstance(value, bool) else str(value).strip().lower() in {"1", "true", "yes", "on"}
 
@@ -1493,9 +1521,6 @@ class EmberfoldEngine(ContextEngine):
         started, self._job = time.monotonic(), job
         self._tokenizer_calls, self._summary_usage, self._summary_seconds = 0, {"calls": 0}, 0.0
         self._token_limitations, self._focus_topic = set(), ""
-        for path in data_path(self.home).glob("*.prepared.json"):
-            if time.time() - path.stat().st_mtime > PREPARED_DAYS * 86400:
-                path.unlink(missing_ok=True)
         active = self._conversation()
         head = checkpoint_in(active)
         self.namespace = self._namespace(head)
@@ -1508,6 +1533,7 @@ class EmberfoldEngine(ContextEngine):
         window = plan["window"]
         target = max(window["target"] - max(0, window["trigger"] - tokens), window["target"] * 7 // 10)
         rows = {message["id"]: message for message in [*request["history"], *request["current"]]}
+        conversation, opened = (request, bool(reasoning)), plan["state"]["opened"]
         prepared_for, known = self._prepared_for(request), set((request["checkpoint"] or {}).get("source_message_ids", []))
         previous, base = self._fitting_prepared(request, pending), None
         if previous:
@@ -1527,17 +1553,23 @@ class EmberfoldEngine(ContextEngine):
         candidate = result.get("candidate_checkpoint")
         if not candidate:
             return
-        freed = (result.get("tokens_before") or 0) - result["tokens"]["input_tokens"]
         if base:
             # The checkpoint in between was never published, so this one takes its place.
             body = {**candidate, "parent_id": base["parent_id"], "generation": base["generation"]}
             del body["checkpoint_sha256"]
             candidate = result["candidate_checkpoint"] = {**body, "checkpoint_sha256": digest(body)}
             result["omitted_observations"] = [*previous["result"].get("omitted_observations", []), *result.get("omitted_observations", [])]
-            freed += previous["freed"]
         covered = set(candidate["source_message_ids"])
         sources = {identity: digest(message) for identity, message in rows.items() if identity in covered - known}
-        if covered - set(rows) or set(sources) & set(pending) or freed <= (previous["freed"] if previous else 0):
+        if covered - set(rows) or set(sources) & set(pending):
+            return
+        # Compare the real conversation with the one this result leads to. The worker saw an unpublished checkpoint in its place.
+        sealed = {"version": 3, "checkpoint": candidate, "sealed": {"count": 1, "digest": "0" * 64, "last": next(iter(sources), None)},
+                  "adapter_policy_sha256": checkpoint_settings_digest(self.settings), "rebuild_from": None}
+        after = [*(message for message in messages if message["role"] == "system"), self._record(sealed, opened["hints"] if opened else []),
+                 *(message for message in live if message.get("message_uid") not in sources)]
+        freed = self._count_rendered(messages, *conversation)["tokens"] - self._count_rendered(after, *conversation)["tokens"]
+        if freed <= (previous["freed"] if previous else 0) or job.dropped.is_set():
             return
         seconds = round(time.monotonic() - started + (previous["seconds"] if previous else 0), 1)
         calls = self._summary_usage["calls"] + (previous["calls"] if previous else 0)
@@ -1751,9 +1783,8 @@ class EmberfoldEngine(ContextEngine):
             self._pace(before, counted["tokens"], limits)
 
     def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context="", bypass_cooldown=False, **kwargs):
-        with self._lock:
-            # A job may be working on this compaction. It saves what it has, and this pass can go on from there.
-            background.stop((str(self.home), self.session_id), STOP_SECONDS)
+        # A job may be working on this compaction. It saves what it has, and this pass can use it.
+        with self._lock, background.foreground((str(self.home), self.session_id), STOP_SECONDS):
             started, prepared = time.monotonic(), None
             token = _deadline.set(started + self.settings["timeout_seconds"])
             self._tokenizer_calls = 0
@@ -1936,7 +1967,7 @@ class EmberfoldEngine(ContextEngine):
                 outcome = "prepared"
                 return output
             except Exception as error:
-                if prepared:
+                if prepared and str(error).split(":", 1)[0] not in {"COMPACTION_CANCELLED", "COMPACTION_TIMEOUT"}:
                     # It fitted the conversation but could not be published. Summarize now, as without it.
                     logger.warning("Emberfold could not use a prepared compaction (%s)", type(error).__name__)
                     self._prepared_path().unlink(missing_ok=True)

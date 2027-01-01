@@ -4250,6 +4250,7 @@ class PreparedTests(unittest.TestCase):
                         patch.object(background, "POLL_SECONDS", 0.02)):
             patcher.start()
             self.addCleanup(patcher.stop)
+        background._turns.clear()
 
     def size(self, view):
         request, _, _, _, reasoning, _ = self.engine._prepare(view, False, active=self.database.active)
@@ -4406,7 +4407,7 @@ class PreparedTests(unittest.TestCase):
         self.compact()
 
     def test_a_compaction_stops_the_job_and_continues_from_its_result(self):
-        self.hold = 3
+        self.hold = 4
         self.engine.on_turn_complete(self.talk(0.9))
         self.assertTrue(self.holding.wait(20))
         calls = self.llm.calls
@@ -4473,6 +4474,10 @@ class PreparedTests(unittest.TestCase):
             self.engine.config["compression"] = {"prepare_ahead": value}
             refused()
         self.engine.config["compression"] = {}
+        self.engine.settings["prepare_ahead"] = False
+        refused()
+        del self.engine.settings["prepare_ahead"]
+        self.engine.config["compression"] = {}
         with patch.dict(sys.modules, {"agent.auxiliary_client": types.ModuleType("agent.auxiliary_client")}):
             refused()
         self.engine.on_turn_complete(view)
@@ -4496,12 +4501,16 @@ class PreparedTests(unittest.TestCase):
                 break
         self.assertGreater(len(set(sizes)), 1, sizes)
         self.assertEqual(sizes, sorted(sizes))
+        claimed = self.prepared()[0]["freed"]
         self.hold = None
         generation = (self.head(self.database.active) or {}).get("generation", 0)
         calls = self.llm.calls
         _, output = self.compact()
         self.assertEqual((self.llm.calls, self.engine.last_result["method"]), (calls, "prepared_ahead"))
-        self.assertLess(self.engine.last_result["tokens"], 12000 * 0.95)
+        result = self.engine.last_result
+        self.assertLess(result["tokens"], 12000 * 0.95)
+        # The amount recorded over all the jobs is what the conversation really gives up.
+        self.assertAlmostEqual(claimed, result["tokens_before"] - result["tokens"], delta=250)
         self.commit(output)
         self.assertEqual(self.head(self.database.active)["generation"], generation + 1)
         self.assert_recallable(self.covered())
@@ -4517,8 +4526,97 @@ class PreparedTests(unittest.TestCase):
         _, output = self.compact()
         self.assertGreater(self.llm.calls, calls)
         self.commit(output)
-        self.idle(self.talk(0.9))
         self.assertFalse(stale.exists())
+
+    def test_a_compaction_does_not_wait_for_the_job_of_another_session(self):
+        self.hold = 0
+        self.engine.on_turn_complete(self.talk(0.9))
+        self.assertTrue(self.holding.wait(20))
+        ran = []
+        other = background.start((str(self.home), "session-2"), ran.append, lambda: None)
+        time.sleep(0.1)
+        seen = []
+        with background.foreground((str(self.home), "session-2"), 20):
+            other.thread.join(5)
+            self.assertFalse(other.thread.is_alive())
+            # The first session's job steps back, and stays away for as long as someone waits.
+            self.hold, first = None, self.jobs()[0]
+            deadline = time.monotonic() + 5
+            while background._model.locked() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            calls = self.llm.calls
+            time.sleep(0.2)
+            seen = [background._model.locked(), self.llm.calls - calls, first.thread.is_alive()]
+        self.assertEqual((seen, ran), ([False, 0, True], []))
+        self.settle()
+        self.assertEqual(len(self.prepared()), 1)
+
+    def test_a_job_stays_away_while_a_turn_runs_in_another_session(self):
+        view = self.talk(0.9)
+        self.engine.observe_turn_start(session_id="session-2")
+        calls = self.llm.calls
+        self.engine.on_turn_complete(view)
+        time.sleep(0.2)
+        self.assertEqual((self.llm.calls, len(self.jobs())), (calls, 1))
+        self.engine.observe_turn_end(session_id="session-2")
+        self.settle()
+        self.assertEqual(len(self.prepared()), 1)
+
+    def test_a_job_ends_with_its_session(self):
+        view = self.talk(0.9)
+        self.idle(view)
+        namespace = self.engine.namespace
+        self.engine.on_session_reset()
+        self.assertEqual(self.prepared(), [])
+        for end in ("reset", "end"):
+            self.engine.bind_session_state(self.database, "session-1")
+            self.engine.on_session_start("session-1")
+            self.assertEqual(self.engine.namespace, namespace)
+            self.engine.last_prompt_tokens = 11000
+            self.hold = self.llm.calls + (2 if end == "reset" else 0)
+            self.holding.clear()
+            self.engine.on_turn_complete(view)
+            self.assertTrue(self.holding.wait(20))
+            job, = self.jobs()
+            self.engine.on_session_reset() if end == "reset" else self.engine.on_session_end("session-1", view)
+            job.thread.join(20)
+            self.assertEqual((self.jobs(), self.prepared()), ([], []))
+        for platform in ("cron", "subagent"):
+            self.engine.on_session_start("session-1", platform=platform)
+            self.engine.last_prompt_tokens = 11000
+            self.engine.on_turn_complete(view)
+            self.assertEqual(self.jobs(), [])
+
+    def test_a_cancelled_compaction_keeps_what_was_prepared(self):
+        self.idle(self.talk(0.9))
+        kept = self.prepared()
+        self.assertEqual(len(kept), 1)
+        view = self.talk(1.0)
+        calls = self.llm.calls
+        with patch.object(self.engine, "_check_publication", side_effect=engine_module.EmberfoldError("COMPACTION_CANCELLED")):
+            with self.assertRaisesRegex(engine_module.EmberfoldError, "COMPACTION_CANCELLED"):
+                self.engine.compress(view, current_tokens=self.engine.last_prompt_tokens)
+        self.assertEqual((self.prepared(), self.llm.calls), (kept, calls))
+        self.compact()
+        self.assertEqual((self.llm.calls, self.engine.last_result["method"]), (calls, "prepared_ahead"))
+
+    def test_a_server_with_one_slot_needs_an_explicit_setting(self):
+        url = "http://127.0.0.1:9"
+        self.engine.settings["tokenizer_url"] = url
+        self.engine.config["auxiliary"] = {"compression": {"base_url": url + "/v1"}}
+        with patch.object(background, "server_load", return_value=(0.0, 0.0)), patch.object(background, "single_slot", return_value=True), \
+                patch.object(engine_module, "measured_tokens", side_effect=ValueError("no tokenizer")):
+            view, calls = self.talk(0.9), self.llm.calls
+            self.idle(view)
+            self.assertEqual((self.llm.calls, self.prepared()), (calls, []))
+            policy = engine_module.checkpoint_settings_digest(self.engine.settings)
+            self.engine.settings["prepare_ahead"] = True
+            self.assertEqual(engine_module.checkpoint_settings_digest(self.engine.settings), policy)
+            self.idle(view)
+            self.assertEqual(len(self.prepared()), 1)
+        entry = {"plugins": {"entries": {"emberfold-hermes": {"settings": {"prepare_ahead": "yes"}}}}}
+        with self.assertRaisesRegex(engine_module.EmberfoldError, "prepare_ahead"):
+            engine_module.settings_from(entry)
 
     def test_server_load_reads_llama_cpp_metrics(self):
         class Opener:
@@ -4526,7 +4624,7 @@ class PreparedTests(unittest.TestCase):
 
             def open(self, url, timeout):
                 if self.body is None:
-                    raise OSError("unavailable")
+                    raise engine_module.EmberfoldError("TOKENIZER_REDIRECT_REFUSED")
                 self.url = url
                 return contextlib.closing(types.SimpleNamespace(read=lambda size: self.body, close=lambda: None))
         opener = Opener()
@@ -4535,6 +4633,9 @@ class PreparedTests(unittest.TestCase):
         for body in (b"other 1", None):
             opener.body = body
             self.assertIsNone(background.server_load("http://127.0.0.1:1", opener))
+            self.assertFalse(background.single_slot("http://127.0.0.1:1", opener))
+        opener.body = b'{"total_slots": 1}'
+        self.assertTrue(background.single_slot("http://127.0.0.1:1", opener))
 
 
 class OnboardingTests(unittest.TestCase):

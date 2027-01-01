@@ -374,7 +374,7 @@ automatic trigger.
 Settings live under `plugins.entries.emberfold-hermes.settings`; setup records
 effective values so changes to built-in compressor settings do not silently
 change an existing Emberfold policy. Available settings include `profile`
-(`general`, `creative`, `reflective`), `trigger_percent`, `target_percent`, legacy `trigger_ratio`, `recent_exchanges`,
+(`general`, `creative`, `reflective`), `trigger_percent`, `target_percent`, `prepare_ahead`, legacy `trigger_ratio`, `recent_exchanges`,
 `protect_first_n`, `protect_last_n`, summarizer input/output/summary token budgets,
 `output_reserve_tokens`, `safety_tokens`, `timeout_seconds`, `max_passes`,
 `require_measured_tokens`, and `tokenizer_url`.
@@ -470,7 +470,7 @@ session is reloaded and refuses some full reloads. It does not affect compaction
 A compaction waits for the summarizer, which can take minutes on a local model. When a reply leaves the conversation at 88% of the
 trigger or more, Emberfold waits five seconds and then prepares the next compaction in the background. The conversation does not change. The
 result is saved in `plugin-data/emberfold-hermes/*.prepared.json`, readable only by its owner. It contains summary text. It is deleted when
-the next compaction is committed, when it no longer fits, or during later background work once it is a week old.
+the next compaction is committed, when it no longer fits, when the session is reset, or once it is a week old.
 
 The compaction at the trigger uses the result when every message it covers is unchanged, and the checkpoint, protected passages and settings are the
 same. It then needs no summarizer call, and `last_result.method` is `prepared_ahead`. Otherwise it summarizes as usual. A manual `/compress` always
@@ -478,22 +478,21 @@ summarizes.
 
 The background work gives way to everything else:
 
-- A new turn in the same session ends it. Any other model call in this Hermes process interrupts it.
+- A new turn in the same session ends it. A turn or compaction in another session, and any other model call in this Hermes process, interrupts it.
 - If `tokenizer_url` is the summarizer's llama.cpp server and that server runs with `--metrics`, requests from other programs interrupt it too.
   Emberfold reads only the number of running and waiting requests.
 - Finished portions are kept. The next quiet moment continues from them.
 
-It follows Hermes's `compression.prepare_ahead` setting, which is on by default, and needs `trigger_percent` and `target_percent`. To turn it off:
+It needs `trigger_percent` and `target_percent`. The plugin setting `prepare_ahead` turns it on or off. Without that setting it follows Hermes's
+`compression.prepare_ahead`, which is on by default, except on a llama.cpp server with one slot, described below.
 
-```sh
-hermes config set compression.prepare_ahead false
-```
-
-A single long turn has no quiet moment, so it still compacts on its own.
+A single long turn has no quiet moment, so it still compacts on its own. Scheduled runs and subagents do not prepare anything.
 
 **llama.cpp with one slot:** the summary requests take the slot from the conversation, which the server then keeps in its prompt cache in RAM.
-If that cache is too small, the server drops the conversation and reads it again at the next message. Set `--cache-ram` high enough for the
-conversation and about 20 summary requests. In one measurement with a 234,000 token conversation, the default of 8192 MiB was not enough.
+If that cache is too small, the server drops the conversation and reads it again at the next message. In one measurement with a 214,000 token
+conversation and the default of 8192 MiB, that message took 65 seconds instead of less than one. Emberfold therefore prepares nothing on a server
+that `tokenizer_url` shows to have one slot, until you set `prepare_ahead: true` under the plugin's `settings`. First raise `--cache-ram`
+so that it holds the conversation and about 20 summary requests, and check that a message after a prepared compaction still starts quickly.
 
 ## Upgrade, rollback, and removal
 
