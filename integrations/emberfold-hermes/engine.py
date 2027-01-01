@@ -20,6 +20,7 @@ from pathlib import Path
 
 from agent.context_engine import ContextEngine
 
+from . import background
 from .history import EMPTY, IndexFailed, open_history, total
 from .protocol import EmberfoldError, worker
 
@@ -50,6 +51,9 @@ STEP_REQUEST_LIMIT = 1200
 SHORTEST_TAIL = 6  # Messages kept when the turn would otherwise stop.
 TIMED_SESSIONS = 100
 OVER_BUDGET = "the newest messages and protected content alone exceed the safe input limit"
+PREPARE_FROM = 0.88  # Of the trigger. From here on the next compaction is prepared between turns.
+PREPARED_DAYS = 7
+STOP_SECONDS = 20  # How long a compaction waits for a stopped job to save what it has.
 FINISH_SECONDS = 10  # Kept free after an optional summarizer call, so the pass can still publish what it has.
 # Failures that change nothing. An automatic pass reports them and lets a fitting turn continue.
 CONTINUE_REASONS = {
@@ -665,6 +669,7 @@ class EmberfoldEngine(ContextEngine):
         self.last_error = None
         self._token_limitations = set()
         self._lock = threading.RLock()
+        self._job = None
         self._apply_window()
 
     def _apply_window(self):
@@ -802,7 +807,15 @@ class EmberfoldEngine(ContextEngine):
                 while len(_requests) > 512:
                     _requests.pop(next(iter(_requests)))
 
+    def observe_turn_start(self, session_id="", **kwargs):
+        background.give_way(str(self.home), session_id)
+
+    def observe_auxiliary_call(self, aux_task="", session_id="", **kwargs):
+        if aux_task != TASK:
+            background.give_way(str(self.home), None)
+
     def observe_provider_request(self, request=None, session_id="", **kwargs):
+        background.give_way(str(self.home), session_id)
         if self.config.get("context", {}).get("engine") != "emberfold" or not isinstance(request, dict):
             return None
         tools = request.get("tools", [])
@@ -1080,6 +1093,8 @@ class EmberfoldEngine(ContextEngine):
         if not self.llm:
             raise EmberfoldError("SUMMARIZER_UNAVAILABLE: enable the plugin in Hermes")
         optional = bool(params.get("optional"))
+        if self._job and not self._job.free():
+            return self._given_way(optional)
         if optional and (remaining := remaining - FINISH_SECONDS) < 1:
             return {"stopped": True}
         options = {"task": TASK, "max_tokens": params["max_tokens"],
@@ -1124,6 +1139,11 @@ class EmberfoldEngine(ContextEngine):
             if _deadline.get() and time.monotonic() >= _deadline.get():
                 raise EmberfoldError("COMPACTION_TIMEOUT") from None
             raise EmberfoldError("PROVIDER_FAILED: host-owned summarization did not complete") from None
+        except BaseException:
+            # Hermes reports a cancelled call this way, so that no retry takes it for a failed one.
+            if self._job and self._job.is_set():
+                return self._given_way(optional)
+            raise
         finally:
             self._summary_seconds = getattr(self, "_summary_seconds", 0.0) + time.monotonic() - summary_started
         parsed = getattr(result, "parsed", None)
@@ -1147,6 +1167,13 @@ class EmberfoldEngine(ContextEngine):
         route = auxiliary_route(self.config)
         return {"text": "" if limited else text, "output_limit": limited, "provider": "hermes:" + (getattr(result, "provider", None) or route["provider"]),
                 "model": getattr(result, "model", None) or route["model"]}
+
+    @staticmethod
+    def _given_way(optional):
+        """A prepared compaction that has to stop keeps the portions it has finished."""
+        if optional:
+            return {"stopped": True}
+        raise EmberfoldError("COMPACTION_CANCELLED")
 
     def _run(self, operation, payload, *, reasoning=None, handoff=None, plan=None):
         route = auxiliary_route(self.config)
@@ -1426,6 +1453,103 @@ class EmberfoldEngine(ContextEngine):
                                                         "projection": projection, "final_pass": self._unchanged_passes >= 2, "listed": listed,
                                                         "state": {"opened": opened, "blocks": blocks, "converted": converted}}
 
+    def on_turn_complete(self, messages, usage=None, **meta):
+        """Near the trigger, prepares the next compaction while nobody waits for it. The conversation does not change."""
+        limits = self._apply_window()
+        if (not limits or not self._has_store or not self.session_id or not self.llm or meta.get("interrupted") or meta.get("failed")
+                or self.config.get("context", {}).get("engine") != "emberfold" or not self._prepares_ahead()):
+            return
+        tokens = self.last_prompt_tokens + self.last_completion_tokens
+        if tokens < limits["trigger_tokens"] * PREPARE_FROM:
+            return
+        with self._lock:
+            ahead = copy.copy(self)
+        ahead._lock = threading.RLock()
+        ahead._compression_cancelled_check = None
+        url = self.settings.get("tokenizer_url")
+        route = auxiliary_route(self.config)["base_url"]
+        known = url and tokenizer_transport_allowed(url, route) and route.rstrip("/").removesuffix("/v1") == url.rstrip("/").removesuffix("/v1")
+        opener = urllib.request.build_opener(NoRedirect())
+        background.start((str(self.home), self.session_id), lambda job: ahead._prepare_ahead(messages, tokens, job),
+                         lambda: background.server_load(url, opener) if known else None)
+
+    def _prepares_ahead(self):
+        """Hermes's own switch for the same feature of its built-in compressor."""
+        value = self.config.get("compression", {}).get("prepare_ahead", True)
+        return value if isinstance(value, bool) else str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+    def _prepared_path(self):
+        return data_path(self.home) / (digest(self.namespace) + ".prepared.json")
+
+    def _prepared_for(self, request):
+        """What a prepared result depends on besides the messages that it covers."""
+        return digest([request["checkpoint"], request["protected"], request["policy"], checkpoint_settings_digest(self.settings),
+                       self.context_length, load_protections(self.home, self.namespace)])
+
+    def _prepare_ahead(self, messages, tokens, job):
+        started, self._job = time.monotonic(), job
+        self._tokenizer_calls, self._summary_usage, self._summary_seconds = 0, {"calls": 0}, 0.0
+        self._token_limitations, self._focus_topic = set(), ""
+        for path in data_path(self.home).glob("*.prepared.json"):
+            if time.time() - path.stat().st_mtime > PREPARED_DAYS * 86400:
+                path.unlink(missing_ok=True)
+        active = self._conversation()
+        self.namespace = self._namespace(checkpoint_in(active))
+        if (data_path(self.home) / (digest(self.namespace) + ".rebuild.json")).exists() or self._listed:
+            return
+        request, _, _, pending, reasoning, plan = self._prepare(messages, False, active=active)
+        handoff, state = plan.pop("handoff"), plan.pop("state")
+        if state["converted"]:
+            return  # The first compaction in the current format needs no summary.
+        # The conversation grows until the trigger. Free that much more, so that it then lands on the configured target.
+        window = plan["window"]
+        grows = max(0, window["trigger"] - tokens)
+        plan["window"] = {**window, "target": max(window["target"] - grows, window["target"] * 7 // 10), "continuing": True}
+        result = self._run("prepare", request, reasoning=reasoning, handoff=handoff, plan=plan)
+        candidate = result.get("candidate_checkpoint")
+        if not candidate:
+            return
+        known = set((request["checkpoint"] or {}).get("source_message_ids", []))
+        sources = {message["id"]: digest(message) for message in [*request["history"], *request["current"]]
+                   if message["id"] in set(candidate["source_message_ids"]) - known}
+        freed = (result.get("tokens_before") or 0) - result["tokens"]["input_tokens"]
+        if set(sources) & set(pending) or freed < window["trigger"] * 0.03:
+            return
+        prepared_for = self._prepared_for(request)
+        previous = self._read_prepared()
+        if previous and previous["for"] == prepared_for and len(previous["sources"]) >= len(sources):
+            return
+        private_json(self._prepared_path(), {"version": 1, "for": prepared_for, "sources": sources, "seconds": round(time.monotonic() - started, 1),
+            "usage": self._summary_usage, "token_limitations": sorted(self._token_limitations),
+            "result": {key: result[key] for key in ("candidate_checkpoint", "omitted_observations", "limitations", "protected_spans_verified", "tokens")
+                       if key in result}})
+        logger.info("Emberfold prepared the next compaction (%d messages, %.0f s)", len(sources), time.monotonic() - started)
+
+    def _read_prepared(self):
+        try:
+            prepared = json.loads(self._prepared_path().read_text())
+        except (OSError, ValueError):
+            return None
+        return prepared if isinstance(prepared, dict) and prepared.get("version") == 1 else None
+
+    def _take_prepared(self, messages, request, pending, reasoning):
+        """A result prepared between turns, if every message it covers is still the same. Otherwise this pass does the work."""
+        prepared = self._read_prepared()
+        if not prepared:
+            return None
+        rows = {message["id"]: message for message in [*request["history"], *request["current"]]}
+        newest = [identity for identity in rows][-max(self.protect_last_n, 1):]
+        sources = prepared["sources"]
+        if (prepared["for"] != self._prepared_for(request) or set(sources) & {*pending, *newest}
+                or any(identity not in rows or digest(rows[identity]) != sha for identity, sha in sources.items())):
+            self._prepared_path().unlink(missing_ok=True)
+            return None
+        counted, budget = self._count_rendered(messages, request, reasoning), request["budget"]
+        self._token_limitations.update(prepared["token_limitations"])
+        return {**prepared["result"], "tokens_before": counted["tokens"], "tokens": {**prepared["result"]["tokens"], "method": counted["method"],
+            "max_input_tokens": budget["context_tokens"] - budget["output_reserve_tokens"] - budget["safety_tokens"]},
+            "prepared": {"seconds": prepared["seconds"], "usage": prepared["usage"]}}
+
     def _check_publication(self, previous, candidate, live, stored_protections):
         if load_protections(self.home, self.namespace) != stored_protections:
             raise EmberfoldError("POLICY_CHANGED: protected passages changed during compaction")
@@ -1597,7 +1721,9 @@ class EmberfoldEngine(ContextEngine):
 
     def compress(self, messages, current_tokens=None, focus_topic=None, force=False, memory_context="", bypass_cooldown=False, **kwargs):
         with self._lock:
-            started = time.monotonic()
+            # A job may be working on this compaction. It saves what it has, and this pass can go on from there.
+            background.stop((str(self.home), self.session_id), STOP_SECONDS)
+            started, prepared = time.monotonic(), None
             token = _deadline.set(started + self.settings["timeout_seconds"])
             self._tokenizer_calls = 0
             self._prepared_goal = {}
@@ -1670,9 +1796,11 @@ class EmberfoldEngine(ContextEngine):
                     return self._relist_unsummarized(messages, [*systems, *[copy.deepcopy(pending.get(message_id(message), message)) for message in live]],
                                                      request, state, bool(reasoning), limit)
                 relisted = None
+                if not (force or bypass_cooldown or host_overflow or intent or plan["listed"] or state["converted"] or focus_topic):
+                    prepared = self._take_prepared(messages, request, pending, bool(reasoning))
                 try:
-                    result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning,
-                                       handoff=handoff, plan={**plan, "check_replay": probe})
+                    result = prepared or self._run("rebuild" if intent else "prepare", request, reasoning=reasoning,
+                                                   handoff=handoff, plan={**plan, "check_replay": probe})
                 except EmberfoldError:
                     if not restoring or (relisted := unsummarized()) is None:
                         raise
@@ -1771,10 +1899,17 @@ class EmberfoldEngine(ContextEngine):
                 self._published(candidate, counted, before, limits, started, {
                     "protected_spans": result["protected_spans_verified"], "recall_hints": len(hints),
                     "limitations": sorted(self._token_limitations | set(result["limitations"])),
-                    "provider": candidate["provider"], "model": candidate["model"]}, automatic=not force and not intent)
+                    "provider": candidate["provider"], "model": candidate["model"],
+                    **({"method": "prepared_ahead", "prepared": prepared["prepared"]} if prepared else {})}, automatic=not force and not intent)
                 outcome = "prepared"
                 return output
             except Exception as error:
+                if prepared:
+                    # It fitted the conversation but could not be published. Summarize now, as without it.
+                    logger.warning("Emberfold could not use a prepared compaction (%s)", type(error).__name__)
+                    self._prepared_path().unlink(missing_ok=True)
+                    outcome = None
+                    return self.compress(messages, current_tokens, focus_topic, force, memory_context, bypass_cooldown, **kwargs)
                 code = str(error).split(":", 1)[0]
                 self.last_error = code if isinstance(error, EmberfoldError) and re.fullmatch(r"[A-Z_]{1,64}", code) else "COMPACTION_FAILED"
                 logger.warning("Emberfold compaction failed (%s)", self.last_error)
@@ -1803,11 +1938,13 @@ class EmberfoldEngine(ContextEngine):
                 raise
             finally:
                 _deadline.reset(token)
-                self._record_attempt(outcome, started)
+                if outcome:
+                    self._record_attempt(outcome, started)
 
     def get_status(self):
         limits = self._apply_window()
         return {**super().get_status(), "window": limits,
+                "prepares_ahead": bool(limits) and self._prepares_ahead(),
                 "continuing_to_target": self._continuing(self._active_head), "engine": self.name, "last_result": self.last_result, "last_error": self.last_error,
                 "profile": self.settings["profile"], "source_recovery": "retained-originals-only",
                 "compaction_time": read_time(self.home)["sessions"].get(digest(self.session_id)) if self.session_id else None}
