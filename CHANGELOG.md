@@ -1,5 +1,11 @@
 # Changelog
 
+## Hermes Plugin 0.5.2
+
+- Long sessions keep compacting. Hermes stores every retained message again at each compaction, and Emberfold counted those copies toward its limit of 10,000 source rows. A session with far fewer messages could reach the limit, after which every pass failed with `SOURCE_LIMIT` and ended the turn. The limit now counts different messages. The first stored copy stays the source, as before.
+- A session that does exceed the source limit, or the 16 MiB protocol limit, no longer ends a turn that still fits the window. Hermes shows the reason and the conversation continues unchanged.
+- The summary limit, the settings and the checkpoint and handoff formats are unchanged. Version 0.5.1 can read sessions compacted by 0.5.2 until they reach its row limit.
+
 ## Hermes Plugin 0.5.1
 
 - A full summary can take in new work again. Settled decisions and canon from earlier passes used to stay for good, so a long session could fill its summary with them. Later steps then stayed in the conversation word for word, and each pass took minutes to free little. Now the oldest settled records leave when a new rule, decision, correction or open task needs the space, and those that cite the user leave last. Prohibitions stay. An observation never displaces a decision. The originals stay recallable, with a recall hint.

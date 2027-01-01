@@ -19,7 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This guide covers Hermes plugin 0.5.1, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
+This guide covers Hermes plugin 0.5.2, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
 Node dependency question during installation. If dependencies were skipped, run
@@ -412,8 +412,8 @@ that many messages. A longer opening exchange is summarized like any other, and 
 user request (up to 4,000 characters) stays in the handoff as an exact passage. Historical sources require Hermes's
 durable `message_uid`. During automatic preflight, an unpersisted current exchange
 remains exact and outside checkpoint sources; temporary protocol identities never
-enter the transcript. Compression is bounded to 10,000 source rows, 16 MiB protocol
-messages, 600 seconds maximum, and the configured summarization work limit.
+enter the transcript. Compression is bounded to 10,000 different source messages
+(stored copies of a message count once), 16 MiB protocol messages, 600 seconds maximum, and the configured summarization work limit.
 The configured deadline spans preparation, model and tokenizer calls, counting
 the final handoff, and checkpoint validation.
 Externally owned `codex_app_server` context is not supported. Before the first
@@ -442,7 +442,7 @@ transcripts, or operational inventories belong in the public repository.
 
 ## Upgrade, rollback, and removal
 
-Versions 0.5.0 and 0.5.1 can open each other's checkpoints and those written by 0.4.0. A new handoff with
+Versions 0.5.0 to 0.5.2 can open each other's checkpoints and those written by 0.4.0. A new handoff with
 recall hints uses adapter format 2. **Do not install 0.4.0 over sessions with
 format 2 handoffs.** It cannot read them. It also rejects the new percentage
 settings. To leave Emberfold, switch to the previous Hermes engine using the
