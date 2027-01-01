@@ -1,8 +1,11 @@
-import hashlib
 import argparse
+import contextlib
 import copy
 import importlib.util
 import json
+import os
+import sqlite3
+import hashlib
 import sys
 import tempfile
 import types
@@ -40,6 +43,7 @@ spec.loader.exec_module(plugin)
 engine_module = sys.modules[spec.name + ".engine"]
 onboarding = sys.modules[spec.name + ".onboarding"]
 protocol = sys.modules[spec.name + ".protocol"]
+history_module = sys.modules[spec.name + ".history"]
 
 
 class Summarizer:
@@ -87,6 +91,35 @@ class Database:
                 self.originals.append(copy.deepcopy(message))
 
 
+class Store(Database):
+    """Stores rows as Hermes does: compaction archives the active rows and stores the kept messages again."""
+    def get_messages(self, session_id, include_inactive=False, limit=None, offset=0, **kwargs):
+        self.reads = getattr(self, "reads", 0) + 1
+        return super().get_messages(session_id, include_inactive, limit, offset)
+
+    def _add(self, messages):
+        for message in messages:
+            row = {"id": len(self.originals) + 1, **copy.deepcopy(message), "active": 1, "compacted": 0}
+            row["id"] = len(self.originals) + 1
+            row.setdefault("message_uid", f"row-{row['id']}")
+            self.originals.append(row)
+            self.active.append(row)
+
+    def append(self, messages):
+        self._add(messages)
+        return self.view()
+
+    def commit(self, messages):
+        for row in self.active:
+            # Hermes also archives the rows of the messages it keeps, and stores those again.
+            row.update(active=0, compacted=1)
+        self.active = []
+        self._add([message for message in messages if message["role"] != "system"])
+
+    def view(self):
+        return [{key: value for key, value in row.items() if key not in ("id", "active", "compacted")} for row in copy.deepcopy(self.active)]
+
+
 def turns(start=0, count=6, long=True):
     result = []
     for index in range(start, start + count):
@@ -115,6 +148,36 @@ class EngineTests(unittest.TestCase):
     def tearDown(self):
         self.home_patch.stop()
         self.directory.cleanup()
+
+    def stored(self):
+        """Every different original, as the engine reads it."""
+        with self.engine._history() as history:
+            return list(history.first_copies([row[0] for row in history.db.execute("SELECT uid FROM rows")]).values())
+
+    def hinted(self, messages):
+        """The messages each recall hint stands for."""
+        with self.engine._history() as history:
+            return [ids for _, ids in self.engine._open(engine_module.handoff_in(messages), history)["hints"]]
+
+    def index(self, messages):
+        """A history index over these stored rows."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return history_module.open_history(Path(directory.name) / "index.sqlite",
+                                           lambda offset, limit: copy.deepcopy(messages[offset:offset + limit]), engine_module.describe)
+
+    def head(self, messages, engine=None):
+        """A committed checkpoint with every message it covers, in the order Hermes stored them."""
+        handoff = engine_module.handoff_in(messages)
+        if not handoff or handoff["version"] < 3:
+            return handoff and handoff["checkpoint"]
+        engine = engine or self.engine
+        with engine._history() as history:
+            opened = engine._open(handoff, history)
+            blocks = engine._blocks(opened, history, self.database.active)
+            covered = set(opened["checkpoint"]["source_message_ids"])
+            covered.update(uid for uid, block in history.db.execute("SELECT uid,block FROM entries") if block in blocks)
+            return {**opened["checkpoint"], "source_message_ids": history.in_order(covered)}
 
     def initial(self, extra=None):
         messages = [{"role": "system", "content": "Current policy is authoritative."}, *turns()]
@@ -187,7 +250,7 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(self.engine.last_result["compacted"])
         self.assertFalse(self.engine._last_compression_made_progress)
         self.assertFalse(self.engine.should_compress(4000))
-        self.assertIsNone(engine_module.checkpoint_in(self.database.active))
+        self.assertIsNone(self.head(self.database.active))
 
     def test_source_window_percentages_follow_model_switches_and_reserve_limits(self):
         engine = self.percentage_engine()
@@ -241,7 +304,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.llm.calls, 0)
         first = measure(engine, messages, 60000, 55000)
         self.assertFalse(engine.last_result["target_reached"])
-        self.assertTrue(engine_module.checkpoint_in(first))
+        self.assertTrue(self.head(first))
         # An uncommitted candidate cannot lower the threshold.
         engine.on_session_start("session-1")
         self.assertFalse(engine.should_compress(55000))
@@ -297,13 +360,13 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(engine._last_compression_made_progress)
         self.assertFalse(engine.should_compress(21500))
         self.assertTrue(engine.should_compress(32000 - 2048))
-        self.assertIsNone(engine_module.checkpoint_in(self.database.active))
+        self.assertIsNone(self.head(self.database.active))
 
     def test_candidate_does_not_publish_before_host_commit(self):
         messages = self.initial()
         before = copy.deepcopy(self.database.originals)
         output = self.engine.compress(messages, force=True)
-        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIsNotNone(self.head(output))
         self.assertEqual(self.database.originals, before)
         self.assertFalse(list((self.home / "plugin-data/emberfold-hermes").glob("*.head.json")))
         self.database.commit(output)
@@ -318,7 +381,7 @@ class EngineTests(unittest.TestCase):
         cold.bind_session_state(self.database, "cold-manual")
         cold.context_length = 196608
         output = cold.compress(messages, force=True)
-        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIsNotNone(self.head(output))
         self.assertEqual(self.database.originals, messages)
         self.assertFalse(list(engine_module.data_path(self.home).glob("*.head.json")))
         self.database.commit(output)
@@ -339,7 +402,7 @@ class EngineTests(unittest.TestCase):
         def read_rows(session_id, query):
             self.assertEqual(session_id, "cold-leaf")
             self.assertEqual(query.include_lineage, query.view is all_rows)
-            self.assertEqual(query.limit, engine_module.SOURCE_PAGE)
+            self.assertLessEqual(query.limit, engine_module.SOURCE_PAGE)
             reads.append(query.view)
             rows = self.database.get_messages(session_id, include_inactive=query.include_lineage, limit=query.limit, offset=query.offset)
             return [types.SimpleNamespace(as_wire_row=lambda row=row: row) for row in rows]
@@ -355,7 +418,7 @@ class EngineTests(unittest.TestCase):
             cold.bind_session_state(session_id="cold-leaf", persistence=storage)
             cold.context_length = 32000
             output = cold.compress(messages, force=True)
-            checkpoint = engine_module.checkpoint_in(output)
+            checkpoint = self.head(output)
             self.assertEqual(checkpoint["namespace"], engine_module.namespace_for(None, "cold-root", self.home))
             self.assertIn(active, reads)
             self.assertIn(all_rows, reads)
@@ -366,7 +429,7 @@ class EngineTests(unittest.TestCase):
 
     def test_compaction_deadline_does_not_reset_after_prepare(self):
         messages = self.initial()
-        checkpoint = engine_module.checkpoint_in(self.engine.compress(messages, force=True))
+        checkpoint = self.head(self.engine.compress(messages, force=True))
         calls = []
         now = [0.]
 
@@ -391,7 +454,7 @@ class EngineTests(unittest.TestCase):
         self.assertIs(self.engine.compress(messages, current_tokens=31000), messages)
         self.assertEqual(self.llm.calls, 0)
         output = self.engine.compress(messages, bypass_cooldown=True)
-        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIsNotNone(self.head(output))
 
     def test_host_hard_window_guard_requests_compaction_even_if_measurement_fits(self):
         messages = self.initial()
@@ -399,7 +462,7 @@ class EngineTests(unittest.TestCase):
         self.assertIs(self.engine.compress(messages, current_tokens=window), messages)
         self.assertEqual(self.llm.calls, 0)
         output = self.engine.compress(messages, current_tokens=window + 1)
-        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIsNotNone(self.head(output))
         self.assertIn("Hermes's hard context guard", " ".join(self.engine.last_result["limitations"]))
 
     def test_long_automatic_and_manual_compaction_leave_later_exchanges_verbatim(self):
@@ -415,7 +478,7 @@ class EngineTests(unittest.TestCase):
                 self.llm.calls = 0
                 self.engine.settings["summary_max_tokens"] = 4000 if force else 2000
                 output = self.engine.compress(messages, force=force)
-                checkpoint = engine_module.checkpoint_in(output)
+                checkpoint = self.head(output)
                 covered = checkpoint["source_message_ids"]
                 self.assertTrue(covered)
                 self.assertLess(len(covered), len(messages) // 2)
@@ -483,7 +546,7 @@ class EngineTests(unittest.TestCase):
 
     def test_replay_relief_preserves_checkpoint_and_exact_recall_after_restart(self):
         active, prior = self.structured_history(480, large=True, kind="decision")
-        head = engine_module.checkpoint_in(active)
+        head = self.head(active)
         for group in (active, self.database.active, self.database.originals):
             for row in group:
                 if row.get("message_uid") == "assistant-3":
@@ -493,7 +556,7 @@ class EngineTests(unittest.TestCase):
         with patch.object(self.llm, "complete_structured") as llm:
             output = self.engine.compress(active, current_tokens=33000)
             llm.assert_not_called()
-        self.assertEqual(engine_module.checkpoint_in(output), head)
+        self.assertEqual(self.head(output), head)
         self.assertEqual(self.engine.last_result["generation"], head["generation"])
         self.assertEqual(self.engine.last_result["reasoning_messages"], 1)
         self.adopt(output)
@@ -511,7 +574,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(self.llm.calls, 0)
             self.engine.context_length = 16000
             output = self.engine.compress(messages, current_tokens=16100, force=True)
-        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIsNotNone(self.head(output))
         self.assertGreater(self.llm.calls, 0)
 
     def test_replay_relief_refuses_a_changed_head(self):
@@ -560,7 +623,7 @@ class EngineTests(unittest.TestCase):
                 without = self.engine.last_result["tokens"]
             with self.replay_route(frozenset({"reasoning_content"})):
                 output = self.engine.compress(messages)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         covered = checkpoint["source_message_ids"]
         self.assertEqual(covered, [row["message_uid"] for row in messages[:len(covered)]])
         # Only enough older exchanges to restore headroom are summarized; the rest keep their reasoning.
@@ -591,7 +654,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(self.engine.last_result["tokens"], sent)
             self.engine.context_length = int(sent / 0.8) + 1024 + self.engine.settings["safety_tokens"]
             again = self.engine.compress(active)
-        self.assertEqual(engine_module.checkpoint_in(again)["generation"], 2)
+        self.assertEqual(self.head(again)["generation"], 2)
 
     def test_automatic_compaction_accepts_a_request_just_under_the_trigger(self):
         messages, tokenizer = self.reasoning_session()
@@ -606,7 +669,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(self.llm.calls, 0)
             self.engine.context_length = int(measured / 0.98 / 0.8) + reserved
             output = self.engine.compress(messages)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         self.assertLess(self.engine.last_result["tokens"], measured)
         self.assertLess(len(checkpoint["source_message_ids"]), len(messages) // 2)
         policy = self.engine._policy()
@@ -618,7 +681,7 @@ class EngineTests(unittest.TestCase):
         complete = self.llm.complete
         with tokenizer, patch.object(self.llm, "complete", side_effect=lambda **kwargs: prompts.append(kwargs["messages"]) or complete(**kwargs)):
             output = self.engine.compress(messages, force=True)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         self.assertTrue(prompts)
         self.assertNotIn("Synthetic reasoning", json.dumps([prompts, checkpoint]))
         # The source digest matches the same history without reasoning, so existing checkpoints stay valid.
@@ -655,7 +718,7 @@ class EngineTests(unittest.TestCase):
         self.engine.context_length = 6000
         with tokenizer:
             output = self.engine.compress(messages)
-        covered = len(engine_module.checkpoint_in(output)["source_message_ids"])
+        covered = len(self.head(output)["source_message_ids"])
         retained = [message for message in messages[covered:] if message["role"] == "assistant"]
         # Both the worker's count of the candidate and the final count see the retained reasoning in place.
         for request in self.counted_requests[-2:]:
@@ -689,7 +752,7 @@ class EngineTests(unittest.TestCase):
             return invalid if len(prompts) == 1 else original(**kwargs)
 
         with patch.object(self.llm, "complete", side_effect=reject_then_summarize):
-            self.assertIsNotNone(engine_module.checkpoint_in(self.engine.compress(messages, force=True)))
+            self.assertIsNotNone(self.head(self.engine.compress(messages, force=True)))
         self.assertEqual(len(prompts), 2)
         self.assertEqual(prompts[0]["excerpts"], prompts[1]["excerpts"])
         self.assertNotIn("rejected_candidate", prompts[1])
@@ -717,7 +780,7 @@ class EngineTests(unittest.TestCase):
 
         with patch.object(self.llm, "complete", side_effect=complete) as model:
             output = self.engine.compress(messages, force=True)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         items = checkpoint["summary"]["items"]
         self.assertEqual([item["id"] for item in items], ["old-draft", "correction"])
         self.assertEqual(items[1]["text"], "ERRATA-017 changed the reference to amber.")
@@ -746,7 +809,7 @@ class EngineTests(unittest.TestCase):
 
         with patch.object(self.llm, "complete", side_effect=complete) as model:
             output = self.engine.compress(messages, force=True)
-        items = engine_module.checkpoint_in(output)["summary"]["items"]
+        items = self.head(output)["summary"]["items"]
         self.assertEqual([item["id"] for item in items], ["relevant"])
         self.assertEqual(model.call_count, 1)
         self.assertIn("Excluded unsupported summary items", " ".join(self.engine.last_result["limitations"]))
@@ -760,7 +823,7 @@ class EngineTests(unittest.TestCase):
         self.database.commit(active)
         self.at_trigger(active)
         active = self.adopt(self.engine.compress(copy.deepcopy(active)))
-        before = engine_module.checkpoint_in(active)["summary"]["items"]
+        before = self.head(active)["summary"]["items"]
         active.extend(self.long_turn(100, 20))
         self.database.commit(active)
         self.at_trigger(active)
@@ -778,8 +841,8 @@ class EngineTests(unittest.TestCase):
         with patch.object(self.llm, "complete", side_effect=complete) as model:
             output = self.engine.compress(copy.deepcopy(active))
         self.assertEqual(model.call_count, 1)
-        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"][:-1], before)
-        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"][-1]["id"], "good")
+        self.assertEqual(self.head(output)["summary"]["items"][:-1], before)
+        self.assertEqual(self.head(output)["summary"]["items"][-1]["id"], "good")
         self.assertIn("Excluded unsupported summary items", " ".join(self.engine.last_result["limitations"]))
 
     def test_later_summary_batch_restores_prior_targets_and_keeps_supported_corrections(self):
@@ -812,7 +875,7 @@ class EngineTests(unittest.TestCase):
 
         with patch.object(self.llm, "complete", side_effect=complete):
             output = self.engine.compress(messages, force=True)
-        items = engine_module.checkpoint_in(output)["summary"]["items"]
+        items = self.head(output)["summary"]["items"]
         self.assertGreater(len(batches), 1)
         self.assertTrue(all("validation_error" not in batch for batch in batches))
         self.assertIn("old-draft", {item["id"] for item in items})
@@ -944,7 +1007,8 @@ class EngineTests(unittest.TestCase):
         self.database.commit(active)
         first = copy.deepcopy(active[0])
         for page in (3, 7, 5000):
-            with self.subTest(page=page), patch.object(engine_module, "SOURCE_LIMIT", 60), patch.object(engine_module, "SOURCE_PAGE", page):
+            with self.subTest(page=page), patch.object(engine_module, "SOURCE_LIMIT", 60), \
+                    patch.object(engine_module, "SOURCE_PAGE", page), patch.object(history_module, "PAGE", page):
                 for generation in range(5):
                     output = self.engine.compress(copy.deepcopy(active), force=True)
                     self.assertTrue(self.engine.last_result["compacted"])
@@ -953,9 +1017,9 @@ class EngineTests(unittest.TestCase):
                     self.database.originals.extend(copy.deepcopy(active))
                     self.engine.on_session_start("session-1")
                 self.assertGreater(len(self.database.originals), 60)
-                stored = self.engine._originals()
+                stored = self.stored()
                 self.assertEqual(len({(row["message_uid"], bool(row.get("_compressed_summary"))) for row in stored}), len(stored))
-                covered = engine_module.checkpoint_in(active)["source_message_ids"]
+                covered = self.head(active)["source_message_ids"]
                 recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["user-0"]}))
                 self.assertIn("user-0", covered)
                 self.assertEqual(recalled["messages"], [first])
@@ -965,8 +1029,8 @@ class EngineTests(unittest.TestCase):
         summary = {"role": "assistant", "message_uid": "result", "content": "Summary.", "_compressed_summary": True}
         loose = {"role": "user", "content": "Not stored with an ID."}
         self.database.originals = [summary, original, original | {"content": "Shortened."}, loose, loose, summary]
-        with patch.object(engine_module, "SOURCE_PAGE", 2):
-            self.assertEqual(self.engine._originals(), [summary, original, loose, loose])
+        with patch.object(history_module, "PAGE", 2):
+            self.assertEqual(self.stored(), [original])
 
     def test_an_oversized_history_does_not_end_a_turn_that_still_fits(self):
         messages = self.initial()
@@ -999,7 +1063,7 @@ class EngineTests(unittest.TestCase):
                 self.at_trigger(active)
                 before = self.engine.last_result["tokens"]
                 output = self.engine.compress(copy.deepcopy(active))
-                checkpoint = engine_module.checkpoint_in(output)
+                checkpoint = self.head(output)
                 self.assertEqual(checkpoint["generation"], generation)
                 self.assertLess(self.engine.last_result["tokens"], before)
                 # Both recent exchanges, the request and the configured tail stay exact, and Hermes has nothing to join.
@@ -1014,7 +1078,7 @@ class EngineTests(unittest.TestCase):
         # Once the turn is over, the rest of it is an ordinary exchange that can be summarized whole.
         active = [*active, {"role": "assistant", "message_uid": "turn-done", "content": "Repaired."}, *turns(50, 8)]
         self.database.commit(active)
-        final = engine_module.checkpoint_in(self.engine.compress(copy.deepcopy(active), force=True))
+        final = self.head(self.engine.compress(copy.deepcopy(active), force=True))
         self.assertTrue({"turn-0", "turn-done"} <= set(final["source_message_ids"]))
 
     def test_steps_carry_their_request_and_an_old_request_is_marked_as_older(self):
@@ -1070,7 +1134,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(output[-20:], active[-20:])
         self.engine._unchanged_passes = 2
         output = self.engine.compress(copy.deepcopy(active), current_tokens=trigger)
-        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIsNotNone(self.head(output))
         self.assertLess(len(output), len(active) - 4)
         self.assertEqual(output[-engine_module.SHORTEST_TAIL:], active[-engine_module.SHORTEST_TAIL:])
 
@@ -1111,7 +1175,7 @@ class EngineTests(unittest.TestCase):
                 self.at_trigger(active)
                 self.assertAlmostEqual(self.engine.last_result["tokens"], exact(active), delta=2)
                 output = self.engine.compress(copy.deepcopy(active))
-                self.assertEqual(engine_module.checkpoint_in(output)["generation"], generation)
+                self.assertEqual(self.head(output)["generation"], generation)
                 self.assertAlmostEqual(self.engine.last_result["tokens"], exact(output), delta=2)
                 self.assertAlmostEqual(self.engine.last_result["tokens_before"], exact(active), delta=2)
                 active = self.adopt(output)
@@ -1159,7 +1223,7 @@ class EngineTests(unittest.TestCase):
                         active.extend(rows)
                         step += 1
                     self.database.commit(active)
-        covered = engine_module.checkpoint_in(active)["source_message_ids"]
+        covered = self.head(active)["source_message_ids"]
         for start in range(0, len(covered), 16):
             recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": covered[start:start + 16]}))
             self.assertEqual(recalled["messages"], [sources[identity] for identity in covered[start:start + 16]])
@@ -1197,11 +1261,11 @@ class EngineTests(unittest.TestCase):
                 self.database.commit(active)
                 self.at_trigger(active)
                 output = self.engine.compress(copy.deepcopy(active))
-                checkpoint = engine_module.checkpoint_in(output)
+                checkpoint = self.head(output)
                 active = self.adopt(output)
                 self.queue_rebuild(checkpoint)
                 rebuilt = self.engine.compress(copy.deepcopy(active), force=True)
-                again = engine_module.checkpoint_in(rebuilt)
+                again = self.head(rebuilt)
                 present = {row.get("message_uid") for row in rebuilt} | set(again["source_message_ids"])
                 self.assertLessEqual({row["message_uid"] for row in self.database.originals if not row.get("_compressed_summary")}, present)
                 self.assertLessEqual(set(checkpoint["source_message_ids"]), set(again["source_message_ids"]))
@@ -1210,7 +1274,7 @@ class EngineTests(unittest.TestCase):
                 active = [*self.adopt(rebuilt), *self.long_turn(200, 30)]
                 self.database.commit(active)
                 self.at_trigger(active)
-                self.assertEqual(engine_module.checkpoint_in(self.engine.compress(copy.deepcopy(active)))["generation"], again["generation"] + 1)
+                self.assertEqual(self.head(self.engine.compress(copy.deepcopy(active)))["generation"], again["generation"] + 1)
 
     def large_window(self, rows):
         """A 196,608-token window with the shipped reserve, on a request without tools."""
@@ -1301,7 +1365,7 @@ class EngineTests(unittest.TestCase):
             with self.subTest(overall=overall, sessions=sessions):
                 engine_module.private_json(path, {"version": 1, "all": overall, "sessions": sessions})
                 result = self.engine.compress(messages, force=True)
-                self.assertIsNotNone(engine_module.checkpoint_in(result))
+                self.assertIsNotNone(self.head(result))
                 self.assertEqual(engine_module.read_time(self.home)["all"]["passes"], 1)
 
     def test_a_protected_passage_and_repeated_rebuilds_keep_every_source_recallable(self):
@@ -1314,21 +1378,21 @@ class EngineTests(unittest.TestCase):
                 stored = {row["message_uid"]: copy.deepcopy(row) for row in active}
                 self.at_trigger(active)
                 active = self.adopt(self.engine.compress(copy.deepcopy(active)))
-                covered = set(engine_module.checkpoint_in(active)["source_message_ids"])
+                covered = set(self.head(active)["source_message_ids"])
                 source = next(row for row in stored.values() if row["role"] == "tool" and row["message_uid"] in covered)
                 text = source["content"][:24]
                 span = {"message_id": source["message_uid"], "source_sha256": hashlib.sha256(source["content"].encode()).hexdigest(),
                         "start": 0, "end": 24, "text": text}
                 engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".protected.json"), [span])
                 for generation in range(3):
-                    intent = self.queue_rebuild(engine_module.checkpoint_in(active))
+                    intent = self.queue_rebuild(self.head(active))
                     output = self.engine.compress(copy.deepcopy(active), force=True)
-                    self.assertNotEqual(engine_module.checkpoint_in(output)["id"], engine_module.checkpoint_in(active)["id"])
+                    self.assertNotEqual(self.head(output)["id"], self.head(active)["id"])
                     self.assertTrue(intent.exists())
                     active = self.adopt(output)
                     self.assertFalse(intent.exists())
                     self.assertEqual(self.hermes_joined(active), active)
-                    checkpoint = engine_module.checkpoint_in(active)
+                    checkpoint = self.head(active)
                     self.assertIn(span, checkpoint["protected"])
                     self.assertIn(text, active[0]["content"])
                     self.assertLessEqual(covered, set(checkpoint["source_message_ids"]))
@@ -1348,7 +1412,7 @@ class EngineTests(unittest.TestCase):
         self.large_window(active)
         self.at_trigger(active)
         active = self.adopt(self.engine.compress(copy.deepcopy(active)))
-        head = engine_module.checkpoint_in(active)
+        head = self.head(active)
         intent = self.queue_rebuild(head)
         original = self.engine._run
 
@@ -1367,7 +1431,7 @@ class EngineTests(unittest.TestCase):
                 self.engine.compress(copy.deepcopy(active), force=True)
             self.assertTrue(intent.exists())
             self.assertFalse(self.engine._last_compression_made_progress)
-            self.assertEqual(engine_module.checkpoint_in(self.database.active), head)
+            self.assertEqual(self.head(self.database.active), head)
 
     def test_time_spent_compacting_is_totalled_without_content(self):
         messages = self.initial()
@@ -1399,7 +1463,7 @@ class EngineTests(unittest.TestCase):
         active = [*stored, *fresh]
         self.at_trigger(active)
         output = self.engine.compress(copy.deepcopy(active))
-        self.assertTrue(set(engine_module.checkpoint_in(output)["source_message_ids"]) <= {row["message_uid"] for row in stored})
+        self.assertTrue(set(self.head(output)["source_message_ids"]) <= {row["message_uid"] for row in stored})
         self.assertEqual(output[-len(fresh):], fresh)
 
     def test_context_use_includes_cached_prompt_tokens(self):
@@ -1442,7 +1506,7 @@ class EngineTests(unittest.TestCase):
         self.llm.complete_structured = structured
         messages = self.initial()
         output = self.engine.compress(messages, force=True)
-        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIsNotNone(self.head(output))
         self.assertTrue(captured)
         self.assertEqual(captured[0]["json_schema"]["properties"]["items"]["type"], "array")
         self.assertEqual(captured[0]["task"], "emberfold_compression")
@@ -1483,7 +1547,7 @@ class EngineTests(unittest.TestCase):
                 wrong = self.addition(text="JOB-42 closed.", source_message_ids=cites, **fields)
                 self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [wrong, self.addition(id="good")]})
                 out = self.engine.compress(active, force=True)
-                self.assertEqual([x["id"] for x in engine_module.checkpoint_in(out)["summary"]["items"]], ["task", "good"])
+                self.assertEqual([x["id"] for x in self.head(out)["summary"]["items"]], ["task", "good"])
 
     def submission_history(self, results=None):
         messages = self.initial()
@@ -1528,7 +1592,7 @@ class EngineTests(unittest.TestCase):
         restarted = self.engine.clone_for_agent()
         restarted.bind_session_state(self.database, "session-1")
         restarted.on_session_start("session-1")
-        items = engine_module.checkpoint_in(self.database.active)["summary"]["items"]
+        items = self.head(self.database.active)["summary"]["items"]
         ids = ["receipt", "receipt-2", "receipt-3"]
         self.assertEqual(items, [*prior, {**item, "text": item["text"] + " Cited tool trace=945047e156.",
                          "historical_status": "historical_unverified", "source_message_ids": ids}])
@@ -1549,7 +1613,7 @@ class EngineTests(unittest.TestCase):
                 observation("already", ["5"], "JOB-42 failed. trace=AcDeF234"),
                 observation("uncited", ["1", "2"])]
         self.llm.complete_structured = lambda **kw: self.structured_reply({"items": rows})
-        items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"][-len(rows):]
+        items = self.head(self.engine.compress(active, force=True))["summary"]["items"][-len(rows):]
         self.assertEqual(items[0]["text"], "JOB-42 failed. Cited tool trace=AcDeF234.")
         self.assertEqual([x["text"] for x in items[1:]], [x["text"] for x in rows[1:]])
 
@@ -1566,7 +1630,7 @@ class EngineTests(unittest.TestCase):
         rows.append({**rows[0], "id": "user", "source_message_ids": ["opening"]})
         self.database.commit(messages)
         self.llm.complete_structured = lambda **kw: self.structured_reply({"items": rows})
-        items = engine_module.checkpoint_in(self.engine.compress(messages, force=True))["summary"]["items"]
+        items = self.head(self.engine.compress(messages, force=True))["summary"]["items"]
         self.assertEqual(items[0]["text"], "TASK-8 failed. Cited tool trace=deadbeef.")
         self.assertEqual(items[1:], rows[1:])
 
@@ -1583,7 +1647,7 @@ class EngineTests(unittest.TestCase):
             with patch.object(self.llm, "complete_structured", create=True, return_value=self.structured_reply(summary)) as llm:
                 result = self.engine.compress(messages, force=True)
             self.assertEqual(llm.call_count, 1)
-            self.assertEqual(engine_module.checkpoint_in(result)["summary"], summary)
+            self.assertEqual(self.head(result)["summary"], summary)
 
     def test_trace_with_no_digits_survives_later_consolidation(self):
         messages = self.tool_heavy_opening()
@@ -1607,7 +1671,7 @@ class EngineTests(unittest.TestCase):
             return self.structured_reply({"items": [self.addition(text="Another routine observation.")]})
 
         self.llm.complete_structured = shorten
-        items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+        items = self.head(self.engine.compress(active, force=True))["summary"]["items"]
         self.assertEqual(calls, [["items"], ["edits"]])
         self.assertEqual(items, [{**first, "text": first["text"] + " Cited tool trace=deadbeef."}])
 
@@ -1617,7 +1681,7 @@ class EngineTests(unittest.TestCase):
             item = self.addition(text="JOB-42 completed.", source_message_ids=["3", "5"], **{field: ["task", "other"]})
             self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [item]})
             with self.subTest(field=field):
-                items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+                items = self.head(self.engine.compress(active, force=True))["summary"]["items"]
                 self.assertEqual(items[:-1], prior)
                 self.assertEqual(items[-1][field], ["task"])
 
@@ -1639,7 +1703,7 @@ class EngineTests(unittest.TestCase):
                 return self.structured_reply({"verified_ids": ["status"]})
             return self.structured_reply({"items": [self.addition(text="Routine check.")]})
         self.llm.complete_structured = shorten
-        items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+        items = self.head(self.engine.compress(active, force=True))["summary"]["items"]
         self.assertEqual(items, [first])
 
     def test_completion_keeps_receipt_and_only_supported_links(self):
@@ -1653,7 +1717,7 @@ class EngineTests(unittest.TestCase):
                     return_value=self.structured_reply({"items": [receipt]})) as llm:
                 output = self.engine.compress(active, force=True)
                 self.assertEqual(llm.call_count, 1)
-                items = engine_module.checkpoint_in(output)["summary"]["items"]
+                items = self.head(output)["summary"]["items"]
                 self.assertEqual(items, [*prior, {**receipt, "historical_status": "historical_unverified",
                     "source_message_ids": ["receipt"], "resolves": resolves, "supersedes": supersedes}])
                 limitations = " ".join(self.engine.last_result["limitations"])
@@ -1665,7 +1729,7 @@ class EngineTests(unittest.TestCase):
         receipt = self.addition(text="JOB-42 completed.", source_message_ids=["3"], supersedes=["batch"])
         self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [receipt]})
         output = self.engine.compress(active, force=True)
-        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"], [
+        self.assertEqual(self.head(output)["summary"]["items"], [
             *prior, {**receipt, "historical_status": "historical_unverified", "source_message_ids": ["receipt"],
                      "supersedes": []}])
 
@@ -1676,7 +1740,7 @@ class EngineTests(unittest.TestCase):
         self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [wrong]})
         with self.assertRaisesRegex(protocol.EmberfoldError, "INVALID_SUMMARY"):
             self.engine.compress(active, force=True)
-        self.assertEqual(engine_module.checkpoint_in(self.database.active)["summary"]["items"], prior)
+        self.assertEqual(self.head(self.database.active)["summary"]["items"], prior)
 
     def test_full_budget_cannot_reopen_a_resolved_task(self):
         self.engine.settings["summary_max_tokens"] = 230
@@ -1691,7 +1755,7 @@ class EngineTests(unittest.TestCase):
                 item("done", "status", messages[2]["content"], "assistant-0", resolves=["task"]),
                 item("other", "decision", "Keep files.", "user-1")]
         self.llm.complete_structured = lambda **kw: self.structured_reply({"items": rows})
-        head = engine_module.checkpoint_in(self.engine.compress(messages, force=True))
+        head = self.head(self.engine.compress(messages, force=True))
         self.assertEqual(head["summary"]["items"], rows[-1:])
         self.assertIn("assistant-0", head["source_message_ids"])
 
@@ -1722,7 +1786,7 @@ class EngineTests(unittest.TestCase):
                 self.assertIn("capacity", " ".join(self.engine.last_result["limitations"]))
             else:
                 # Without links, the oldest settled decision gives way. Its source stays covered and recallable.
-                items = engine_module.checkpoint_in(output)["summary"]["items"]
+                items = self.head(output)["summary"]["items"]
                 self.assertEqual([row["id"] for row in items], [f"d{i}" for i in range(1, 64)] + ["change"])
             self.database.active = []
             self.database.originals = []
@@ -1759,7 +1823,7 @@ class EngineTests(unittest.TestCase):
         kept = [row["id"] for row in handoff["checkpoint"]["summary"]["items"]]
         self.assertEqual(kept, ["asked", "rule", "open", "second", "change"])
         # The record that left is offered as a recall hint, and its source is exact.
-        hinted = [mid for hint in handoff["recall_hints"] for mid in engine_module.hint_ids(handoff["checkpoint"], hint)]
+        hinted = [mid for ids in self.hinted(output) for mid in ids]
         self.assertIn("assistant-0", hinted)
         self.adopt(output)
         recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["assistant-0"]}))
@@ -1776,7 +1840,7 @@ class EngineTests(unittest.TestCase):
         self.llm.complete_structured = reply
         output = self.engine.compress(active)
         self.assertNotIn("consolidation_calls", self.engine.last_result["summarizer_usage"])
-        self.assertEqual([row["id"] for row in engine_module.checkpoint_in(output)["summary"]["items"]], [f"d{i}" for i in range(5)])
+        self.assertEqual([row["id"] for row in self.head(output)["summary"]["items"]], [f"d{i}" for i in range(5)])
 
     def test_a_weak_pass_waits_for_growth_and_a_strong_one_continues(self):
         limits = {"max_input_tokens": 384000, "trigger_tokens": 235930, "target_tokens": 196607}
@@ -1808,7 +1872,7 @@ class EngineTests(unittest.TestCase):
         result = self.engine.compress(active, force=True)
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.engine.last_result["summarizer_usage"]["incremental_calls"], 1)
-        head = engine_module.checkpoint_in(result)
+        head = self.head(result)
         self.assertEqual(head["summary"]["items"], [prior, self.addition(source_message_ids=["user-3"],
                          historical_status="historical_unverified")])
         self.adopt(result)
@@ -1834,7 +1898,7 @@ class EngineTests(unittest.TestCase):
         self.assertIn("Output space is tight", repair["system_prompt"])
         self.assertNotIn("DO_NOT_REPLAY", str(repair))
         self.assertNotIn("rejected_candidate", retry)
-        self.assertEqual(engine_module.checkpoint_in(result)["summary"]["items"], [
+        self.assertEqual(self.head(result)["summary"]["items"], [
             prior, self.addition(source_message_ids=["user-3"], historical_status="historical_unverified")])
         usage = self.engine.last_result["summarizer_usage"]
         self.assertEqual(usage["rejections"], {"incremental.output_limit": 1})
@@ -1865,7 +1929,7 @@ class EngineTests(unittest.TestCase):
         # A complete, valid document exactly at the limit is still usable.
         with patch.object(self.llm, "complete_structured",
                           return_value=limited(json.dumps({"items": [self.addition()]}))) as llm:
-            self.assertIsNotNone(engine_module.checkpoint_in(self.engine.compress(active, force=True)))
+            self.assertIsNotNone(self.head(self.engine.compress(active, force=True)))
         self.assertEqual(llm.call_count, 1)
         self.assertEqual(json.loads((path / "last-compaction.json").read_text())["summary_rejections"], {})
 
@@ -1881,7 +1945,7 @@ class EngineTests(unittest.TestCase):
             with self.subTest(reason=reason), patch.object(self.llm, "complete_structured",
                     side_effect=[bad, self.structured_reply({"items": [self.addition()]})]) as llm:
                 output = self.engine.compress(active, force=True)
-                self.assertIsNotNone(engine_module.checkpoint_in(output))
+                self.assertIsNotNone(self.head(output))
                 self.assertEqual(self.engine._summary_usage["rejections"], {"incremental." + reason: 1})
                 self.assertNotIn("PRIVATE_ERROR", str(llm.call_args.kwargs))
                 self.assertNotIn("PRIVATE_ERROR", str(self.engine.last_result))
@@ -1920,7 +1984,7 @@ class EngineTests(unittest.TestCase):
                      self.addition(resolves=["task"])]:
             with self.subTest(item=item), patch.object(self.llm, "complete_structured",
                      return_value=self.structured_reply({"items": [item]})) as llm:
-                old, new = engine_module.checkpoint_in(self.engine.compress(copy.deepcopy(active), force=True))["summary"]["items"]
+                old, new = self.head(self.engine.compress(copy.deepcopy(active), force=True))["summary"]["items"]
                 self.assertEqual(llm.call_count, 1)
                 self.assertEqual(old, prior)
                 self.assertNotEqual(new["id"], "task")
@@ -1939,7 +2003,7 @@ class EngineTests(unittest.TestCase):
             output = self.engine.compress(active)
             self.assertEqual(llm.call_count, 1)
         self.assertTrue(self.engine._last_compression_made_progress)
-        items = engine_module.checkpoint_in(output)["summary"]["items"]
+        items = self.head(output)["summary"]["items"]
         self.assertEqual([item["id"] for item in items], ["task", "pick", "path"])
         self.assertEqual(items[0], prior)
         self.assertEqual(items[1]["resolves"], [])
@@ -1955,7 +2019,7 @@ class EngineTests(unittest.TestCase):
         self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [
             self.addition(kind="correction", text="Use the updated manifest per staging/check.log.")]})
         updated = self.engine.compress(active, force=True)
-        correction = engine_module.checkpoint_in(updated)["summary"]["items"][-1]
+        correction = self.head(updated)["summary"]["items"][-1]
         self.assertIn("deploy/current.toml", correction["text"])
         self.assertEqual(correction["source_message_ids"], ["user-3"])
 
@@ -1965,7 +2029,7 @@ class EngineTests(unittest.TestCase):
             next(row for row in group if row["message_uid"] == "user-3")["content"] = "JOB-42 closed; no longer pending."
         self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [
             self.addition(text="JOB-42 closed. No longer pending.", resolves=["task"])]})
-        summary = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+        summary = self.head(self.engine.compress(active, force=True))["summary"]["items"]
         self.assertEqual(summary[-1]["resolves"], ["task"])
 
     def test_full_checkpoint_keeps_new_items_and_remaps_links(self):
@@ -1989,7 +2053,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(self.engine.last_result["summarizer_usage"]["consolidation_calls"], 1)
         self.assertEqual(self.engine.last_result["summarizer_usage"]["review_calls"], 1)
-        old, new = engine_module.checkpoint_in(result)["summary"]["items"]
+        old, new = self.head(result)["summary"]["items"]
         self.assertNotEqual(old["id"], prior["id"])
         self.assertEqual(old["source_message_ids"], prior["source_message_ids"])
         self.assertEqual(new["supersedes"], [old["id"]])
@@ -2006,7 +2070,7 @@ class EngineTests(unittest.TestCase):
                 {"edits": [{"id": identity, "text": text} for identity in ids]} if "edits" in kw["json_schema"]["properties"] else {"items": [self.addition()]})
             with self.subTest(ids=ids, text=text[:20]):
                 output = self.engine.compress(copy.deepcopy(active), force=True)
-                self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"], [prior])
+                self.assertEqual(self.head(output)["summary"]["items"], [prior])
                 self.assertIn("items left out", " ".join(self.engine.last_result["limitations"]))
 
     def test_reviewer_veto_keeps_the_original_wording(self):
@@ -2023,7 +2087,7 @@ class EngineTests(unittest.TestCase):
         with patch.object(self.llm, "complete_structured", side_effect=veto) as calls:
             output = self.engine.compress(active)
             self.assertEqual(calls.call_count, 3)
-        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"], [prior])
+        self.assertEqual(self.head(output)["summary"]["items"], [prior])
         self.assertTrue(self.engine._last_compression_made_progress)
 
     def test_a_full_summary_leaves_out_the_oldest_minor_records_first(self):
@@ -2046,7 +2110,7 @@ class EngineTests(unittest.TestCase):
             return self.structured_reply({"items": [self.addition(text="Delta uses port 8443." + filler)]})
         self.llm.complete_structured = reply
         output = self.engine.compress(active, force=True)
-        items = engine_module.checkpoint_in(output)["summary"]["items"]
+        items = self.head(output)["summary"]["items"]
         kept = [row["id"] for row in items]
         self.assertIn("rule", kept)
         self.assertIn("change", kept)
@@ -2073,7 +2137,7 @@ class EngineTests(unittest.TestCase):
         with patch.object(self.llm, "complete_structured", return_value=self.structured_reply({"items": [addition]})) as llm:
             output = self.engine.compress(copy.deepcopy(active), force=True)
             self.assertEqual(llm.call_count, 1)
-        packed, new = engine_module.checkpoint_in(output)["summary"]["items"]
+        packed, new = self.head(output)["summary"]["items"]
         self.assertEqual(packed["source_message_ids"], [x["source_message_ids"][0] for x in before])
         self.assertEqual(packed["text"].count(suffix.strip()), 1)
         for n in range(4):
@@ -2098,7 +2162,7 @@ class EngineTests(unittest.TestCase):
         with patch.object(self.llm, "complete_structured", return_value=self.structured_reply({"items": [addition]})) as llm:
             output = self.engine.compress(active, force=True)
             self.assertEqual(llm.call_count, 1)
-        packed, new = engine_module.checkpoint_in(output)["summary"]["items"]
+        packed, new = self.head(output)["summary"]["items"]
         self.assertEqual(packed["source_message_ids"], [x["message_uid"] for x in messages[1:5]])
         self.assertIn("1-2. Group 0", packed["text"])
         self.assertIn("3-4. Group 1", packed["text"])
@@ -2121,7 +2185,7 @@ class EngineTests(unittest.TestCase):
         with patch.object(self.llm, "complete_structured", return_value=self.structured_reply({"items": [addition]})) as llm:
             output = self.engine.compress(active, force=True)
             self.assertEqual(llm.call_count, 1)
-        packed, new = engine_module.checkpoint_in(output)["summary"]["items"]
+        packed, new = self.head(output)["summary"]["items"]
         self.assertEqual(packed["source_message_ids"], [x["message_uid"] for x in messages[1:5]])
         self.assertIn("1-3. Probe 0", packed["text"])
         self.assertIn("2,4,1. Probe 1", packed["text"])
@@ -2137,9 +2201,9 @@ class EngineTests(unittest.TestCase):
         for n in range(5):
             wanted = active[2]["message_uid"]
             self.llm.complete_structured = lambda **kw: self.structured_reply({"items": [self.addition(id=f"round{n}")]})
-            previous = engine_module.checkpoint_in(active)
+            previous = self.head(active)
             active = self.adopt(self.engine.compress(active, force=True))
-            cp = engine_module.checkpoint_in(active)
+            cp = self.head(active)
             self.assertEqual(cp["summary"]["items"][:-1], previous["summary"]["items"])
             self.assertEqual(cp["summary"]["items"][-1]["source_message_ids"], [wanted])
             self.assertEqual(cp["summary"]["items"][0], prior)
@@ -2164,7 +2228,7 @@ class EngineTests(unittest.TestCase):
         with patch.object(self.llm, "complete_structured", return_value=self.structured_reply({"items": [self.addition()]})) as llm:
             output = self.engine.compress(active, force=True)
             self.assertEqual(llm.call_count, 1)
-        self.assertEqual(engine_module.checkpoint_in(output)["summary"]["items"], prior)
+        self.assertEqual(self.head(output)["summary"]["items"], prior)
 
     def structured_turn(self, steps=60, **history):
         """A structured session with a long running turn that needs several summarizer calls."""
@@ -2202,7 +2266,7 @@ class EngineTests(unittest.TestCase):
         calls = []
         self.llm.complete_structured = self.crowded_reply(calls)
         output = self.engine.compress(active)
-        head = engine_module.checkpoint_in(output)
+        head = self.head(output)
         self.assertEqual(calls, ["first", "edit", "review", "later"])
         prior, decision = head["summary"]["items"]
         self.assertEqual(prior["text"], "Track ticket JOB-42; status pending.")
@@ -2232,7 +2296,7 @@ class EngineTests(unittest.TestCase):
         self.llm.complete_structured = self.crowded_reply(calls, extra=True)
         output = self.engine.compress(active, force=True)
         self.assertEqual(calls, ["first", "edit", "review"])
-        prior, decision = engine_module.checkpoint_in(output)["summary"]["items"]
+        prior, decision = self.head(output)["summary"]["items"]
         self.assertEqual(prior["text"], "Track ticket JOB-42; status pending.")
         self.assertEqual(decision["supersedes"], [prior["id"]])
         self.assertIn("Omitted 1 observation", " ".join(self.engine.last_result["limitations"]))
@@ -2267,7 +2331,7 @@ class EngineTests(unittest.TestCase):
         hints = envelope["recall_hints"]
         self.assertEqual([h["terms"] for h in hints], labels)
         self.assertEqual(len({h["detail_id"] for h in hints}), 35)
-        self.assertTrue(all(engine_module.hint_ids(envelope["checkpoint"], h) == ["user-3"] for h in hints))
+        self.assertEqual(self.hinted(output), [["user-3"]] * 35)
 
     def test_recall_hint_cannot_force_an_extra_pass_at_the_window_target(self):
         active, _ = self.saturated_observation()
@@ -2285,7 +2349,7 @@ class EngineTests(unittest.TestCase):
             output = self.engine.compress(active, force=True)
         self.assertTrue(self.engine.last_result["target_reached"])
         self.assertEqual(self.engine.last_result["tokens"], 15999)
-        self.assertEqual(engine_module.handoff_in(output)["version"], 1)
+        self.assertNotIn("recall_hints", engine_module.handoff_in(output))
 
     def test_recall_hint_survives_saturation_another_pass_and_restart(self):
         active, prior = self.saturated_observation()
@@ -2324,16 +2388,26 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(lookup(**args), {"error": "RECALL_INVALID"})
         self.assertEqual(lookup(detail_id="ffffffffffff"), {"error": "RECALL_SCOPE_DENIED"})
         self.database.originals[7]["content"] = "Altered original."
-        self.assertIn("error", lookup(list_details=True))
-        self.assertIn("error", lookup(detail_id=hint["detail_id"]))
+        self.assertEqual(lookup(detail_id=hint["detail_id"]), {"error": "SOURCE_UNAVAILABLE"})
+        self.assertEqual(lookup(message_ids=["user-3"]), {"error": "SOURCE_UNAVAILABLE"})
 
     def test_recall_hint_rejects_invalid_reference_or_injected_instructions(self):
         active, _ = self.saturated_observation()
-        envelope = engine_module.handoff_in(self.engine.compress(active, force=True))
-        envelope["recall_hints"] = engine_module.hint_rows(envelope["recall_hints"])
-        key, terms, at = envelope["recall_hints"][0]
-        for row in ([key, terms, [0]], [key, terms, [True]], [key, terms, [9999]], [key, "altered", at],
-                    [key, terms, at, "extra"], None):
+        record = lambda: next(row["content"] for row in self.engine.compress(active, force=True) if row.get("_compressed_summary"))
+        plain = engine_module.split_handoff(record())[1]
+        self.assertEqual(plain["version"], 3)
+        key, terms = plain["recall_hints"][0]
+        rejected = [(plain, row) for row in ([key], [key, terms, [1]], ["short", terms], [key, "<injected>"], [key, 1], None)]
+        for field, value in (("count", -1), ("count", True), ("digest", "0"), ("last", None), ("extra", 1)):
+            rejected.append(({**plain, "sealed": {**plain["sealed"], field: value}}, [key, terms]))
+        rejected.append(({name: value for name, value in plain.items() if name != "sealed"}, [key, terms]))
+        engine_module.private_json(self.engine._downgrade_path(), {})
+        listed = engine_module.split_handoff(record())[1]
+        self.assertEqual(listed["version"], 2)
+        key, terms, at = listed["recall_hints"][0]
+        rejected.extend((listed, row) for row in ([key, terms, [0]], [key, terms, [True]], [key, terms, [9999]], [key, "altered", at],
+                                                  [key, terms, at, "extra"], None))
+        for envelope, row in rejected:
             changed = copy.deepcopy(envelope)
             if row:
                 changed["recall_hints"][0] = row
@@ -2357,38 +2431,36 @@ class EngineTests(unittest.TestCase):
             output = self.engine.compress(active, force=True)
         self.assertEqual(counts, [True, False])
         self.assertEqual(self.engine.last_result["recall_hints"], 0)
-        self.assertEqual(engine_module.handoff_in(output)["version"], 1)
-        self.assertIn("user-3", engine_module.checkpoint_in(output)["source_message_ids"])
+        self.assertNotIn("recall_hints", engine_module.handoff_in(output))
+        self.assertIn("user-3", self.head(output)["source_message_ids"])
 
     def test_recall_hint_bounds_deduplicates_and_rebinds_only_covered_sources(self):
         ids = [str(n) for n in range(100)]
         history = [{"id": mid, "content": f"Ticket JOB-{mid}.", "reasoning": "Private"} for mid in ids]
         items = [{"text": f"JOB-{mid} Private", "source_message_ids": [mid]} for mid in ids]
-        checkpoint = {"source_message_ids": ids, "namespace": "synthetic"}
-        hints = engine_module.recall_hints(None, checkpoint, [*items, items[-1]], history)
-        self.assertLessEqual(len(engine_module.canonical(engine_module.hint_rows(hints)).encode()), engine_module.HINT_BYTES)
-        self.assertGreater(len(hints), 48)
-        self.assertLessEqual(len(hints), engine_module.MAX_HINTS)
-        self.assertEqual(hints[-1]["terms"], "JOB-99")
-        self.assertEqual(len(set(h["detail_id"] for h in hints)), len(hints))
-        smaller = dict(checkpoint, source_message_ids=["99"])
-        kept = engine_module.recall_hints({"checkpoint": checkpoint, "recall_hints": hints}, smaller, [], history)
-        self.assertEqual(kept, [dict(hints[-1], at=[1])])
-        smaller["source_message_ids"].append("@detail:" + hints[-1]["detail_id"])
-        self.assertEqual(engine_module.recall_hints(None, smaller, items, history), [])
+        for sources in (None, ids):
+            hints = engine_module.recall_hints([], "synthetic", set(ids), [*items, items[-1]], history, sources)
+            self.assertLessEqual(len(engine_module.canonical(engine_module.hint_rows(hints, sources)).encode()), engine_module.HINT_BYTES)
+            self.assertGreater(len(hints), 48)
+            self.assertLessEqual(len(hints), engine_module.MAX_HINTS)
+            self.assertEqual(hints[-1]["terms"], "JOB-99")
+            self.assertEqual(len(set(h["detail_id"] for h in hints)), len(hints))
+        previous = [(hint["terms"], hint["ids"]) for hint in hints]
+        self.assertEqual(engine_module.recall_hints(previous, "synthetic", {"99"}, [], history), [hints[-1]])
+        self.assertEqual(engine_module.hint_rows(hints[-1:], ["99"]), [[hints[-1]["detail_id"], "JOB-99", [1]]])
+        self.assertEqual(engine_module.recall_hints([], "synthetic", {"99", "@detail:" + hints[-1]["detail_id"]}, items, history), [])
 
     def test_recall_hint_lists_companions_beyond_recent_transactions_without_expanding_citations(self):
-        sources = {}
+        rows = []
         for n in range(70):
             calls = [{"id": f"{n}-{i}", "function": {"name": "read_file"}} for i in range(2)]
-            sources[f"request-{n}"] = {"role": "assistant", "tool_calls": calls}
-            for call in reversed(calls):
-                sources[call["id"]] = {"role": "tool", "tool_call_id": call["id"]}
-        head = {"namespace": "synthetic", "source_message_ids": list(sources)}
-        history = [{"id": mid, **row} for mid, row in sources.items()]
+            rows.append({"role": "assistant", "message_uid": f"request-{n}", "tool_calls": calls})
+            rows.extend({"role": "tool", "message_uid": call["id"], "tool_call_id": call["id"]} for call in reversed(calls))
+        history = [{**row, "id": row["message_uid"]} for row in rows]
         items = [{"text": "Observed.", "source_message_ids": [f"{n}-0"]} for n in range(35)]
-        hints = engine_module.recall_hints(None, head, items, history)
-        index = engine_module.detail_index({"checkpoint": head, "recall_hints": hints}, sources)
+        hints = engine_module.recall_hints([], "synthetic", {row["id"] for row in history}, items, history)
+        with self.index(rows) as stored:
+            index = engine_module.detail_index("synthetic", [(hint["terms"], hint["ids"]) for hint in hints], stored, lambda ids: True)
         self.assertEqual(index[hints[-1]["detail_id"]][1], ["34-0"])
         groups = [ids for _, ids in index.values() if len(ids) > 1]
         self.assertEqual(len(groups), 64)
@@ -2403,7 +2475,7 @@ class EngineTests(unittest.TestCase):
         messages[5]["content"] = "private payload " * 4200
         self.database.commit(messages)
         output = self.engine.compress(messages, force=True)
-        self.assertEqual(engine_module.handoff_in(output)["version"], 1)
+        self.assertNotIn("recall_hints", engine_module.handoff_in(output))
         self.adopt(output)
         lookup = lambda **args: json.loads(self.engine.handle_tool_call("emberfold_recall", args))
         entries = lookup(list_details=True)["details"]
@@ -2428,7 +2500,7 @@ class EngineTests(unittest.TestCase):
             return result
         self.llm.complete_structured = update
         output = self.engine.compress(active, force=True)
-        items = engine_module.checkpoint_in(output)["summary"]["items"]
+        items = self.head(output)["summary"]["items"]
         self.assertEqual(len(items), 2)
         self.assertEqual(items[-1]["epistemic_status"], "unresolved")
         self.assertEqual(items[-1]["source_message_ids"], ["user-3"])
@@ -2460,7 +2532,7 @@ class EngineTests(unittest.TestCase):
             return reply
         self.llm.complete_structured = update
         output = self.engine.compress(active)
-        head = engine_module.checkpoint_in(output)
+        head = self.head(output)
         self.assertEqual(calls, ["first", "edit", "review", "later"])
         kept = {m.get("message_uid") for m in output}
         self.assertTrue({"user-3", "assistant-3", "step-result-59"} <= kept)
@@ -2475,7 +2547,7 @@ class EngineTests(unittest.TestCase):
 
     def test_blocked_tool_steps_stay_verbatim_while_later_steps_compact(self):
         active = self.crowded_exchange()
-        parent = engine_module.checkpoint_in(active)
+        parent = self.head(active)
         batches = []
         def update(**kw):
             batch = json.loads(kw["input"][0]["text"])
@@ -2487,7 +2559,7 @@ class EngineTests(unittest.TestCase):
             return self.structured_reply({"items": [self.addition(text="Noted.")]})
         self.llm.complete_structured = update
         output = self.engine.compress(active)
-        head = engine_module.checkpoint_in(output)
+        head = self.head(output)
         self.assertGreater(len(batches), 1)
         self.assertEqual(head["parent_id"], parent["id"])
         self.assertEqual(head["generation"], parent["generation"] + 1)
@@ -2529,7 +2601,7 @@ class EngineTests(unittest.TestCase):
             return self.structured_reply({"items": [item]})
         self.llm.complete_structured = update
         first = self.adopt(self.engine.compress(active))
-        prior = engine_module.checkpoint_in(first)
+        prior = self.head(first)
         self.assertNotIn("step-result-0", prior["source_message_ids"])
         self.engine = self.engine.clone_for_agent()
         self.engine.bind_session_state(self.database, "session-1")
@@ -2537,7 +2609,7 @@ class EngineTests(unittest.TestCase):
         self.at_trigger(first)
         calls.clear()
         output = self.engine.compress(first)
-        head = engine_module.checkpoint_in(output)
+        head = self.head(output)
         self.assertTrue(calls)
         self.assertFalse(any(row["text"].startswith("Result 0.") for rows in calls for row in rows))
         self.assertEqual(head["parent_id"], prior["id"])
@@ -2563,7 +2635,7 @@ class EngineTests(unittest.TestCase):
         block = True
         with self.replay_route(frozenset()):
             first = self.adopt(self.engine.compress(active))
-        self.assertNotIn("step-result-0", engine_module.checkpoint_in(first)["source_message_ids"])
+        self.assertNotIn("step-result-0", self.head(first)["source_message_ids"])
         block = False
         batches.clear()
         with self.replay_route(frozenset({"reasoning_content"})):
@@ -2576,8 +2648,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(len(batches), 1)
         self.assertTrue(all(row.get("older_than_previous") for row in batches[0]))
         self.assertNotIn("Private replay", json.dumps(batches))
-        prior = set(engine_module.checkpoint_in(first)["source_message_ids"])
-        head = engine_module.checkpoint_in(output)
+        prior = set(self.head(first)["source_message_ids"])
+        head = self.head(output)
         self.assertEqual(set(head["source_message_ids"]) - prior, {"step-call-0", "step-result-0"})
         self.assertEqual(first[-6:], output[-6:])
 
@@ -2587,9 +2659,9 @@ class EngineTests(unittest.TestCase):
         first, batches, output = self.retry_large_step()
         self.assertEqual(len(batches), 1)
         self.assertFalse(any(row.get("older_than_previous") for row in batches[0]))
-        head = engine_module.checkpoint_in(output)
+        head = self.head(output)
         self.assertNotIn("step-result-0", head["source_message_ids"])
-        self.assertLess(set(engine_module.checkpoint_in(first)["source_message_ids"]), set(head["source_message_ids"]))
+        self.assertLess(set(self.head(first)["source_message_ids"]), set(head["source_message_ids"]))
 
     def test_do_not_archive_steps_whose_unresolved_work_would_disappear(self):
         active = self.crowded_exchange(kind="decision")
@@ -2606,7 +2678,7 @@ class EngineTests(unittest.TestCase):
             return self.structured_reply({"items": [item]})
         self.llm.complete_structured = update
         output = self.engine.compress(active)
-        head = engine_module.checkpoint_in(output)
+        head = self.head(output)
         self.assertIn(active[3], output)
         self.assertIn(active[4], output)
         self.assertNotIn("step-result-0", head["source_message_ids"])
@@ -2630,7 +2702,7 @@ class EngineTests(unittest.TestCase):
         output = self.engine.compress(active)
         self.assertTrue(all(row in output for row in active[3:7]))
         self.assertEqual([r["text"] for r in calls[1]], [r["text"] for r in calls[0][4:]])
-        head = engine_module.checkpoint_in(output)
+        head = self.head(output)
         self.assertIn("step-result-2", head["source_message_ids"])
         self.assertNotIn("step-result-1", head["source_message_ids"])
 
@@ -2656,7 +2728,7 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(blocked)
         pair = {"step-" + blocked[0], "result-" + blocked[0]}
         self.assertTrue(pair <= {r.get("message_uid") for r in output})
-        self.assertTrue(pair.isdisjoint(engine_module.checkpoint_in(output)["source_message_ids"]))
+        self.assertTrue(pair.isdisjoint(self.head(output)["source_message_ids"]))
         self.assertNotIn("Omitted 1 open_item", str(self.engine.last_result))
 
     def test_later_capacity_failure_preserves_intervening_parallel_step(self):
@@ -2685,7 +2757,7 @@ class EngineTests(unittest.TestCase):
             return self.structured_reply({"items": [item]})
         self.llm.complete_structured = reply
         output = self.engine.compress(active)
-        head = engine_module.checkpoint_in(output)
+        head = self.head(output)
         self.assertEqual(groups[:3], [False, True, False])
         self.assertTrue(all(row in output for row in active[first:first+3]))
         self.assertTrue({"step-call-0", "step-result-0"} <= set(head["source_message_ids"]))
@@ -2735,7 +2807,7 @@ class EngineTests(unittest.TestCase):
         with clock:
             result = self.engine.compress(active)
         self.assertEqual(count, len(times))
-        self.assertEqual(len(engine_module.checkpoint_in(result)["summary"]["items"]), 1 + len(times))
+        self.assertEqual(len(self.head(result)["summary"]["items"]), 1 + len(times))
         self.assertEqual(result[-6:], active[-6:])
 
     def test_slow_rewrite_consumes_time_without_inflating_the_next_step_estimate(self):
@@ -2754,7 +2826,7 @@ class EngineTests(unittest.TestCase):
                 result = self.engine.compress(active)
                 self.assertEqual("later" in calls, expected)
                 self.assertTrue(self.engine._last_compression_made_progress)
-                self.assertNotEqual(engine_module.checkpoint_in(active)["id"], engine_module.checkpoint_in(result)["id"])
+                self.assertNotEqual(self.head(active)["id"], self.head(result)["id"])
 
     def test_deferred_portions_do_not_count_as_freed_space(self):
         active = self.crowded_exchange(kind="decision")
@@ -2775,13 +2847,13 @@ class EngineTests(unittest.TestCase):
         first = True
         self.llm.complete_structured = reply
         output = self.adopt(self.engine.compress(active))
-        prior = engine_module.checkpoint_in(output)
+        prior = self.head(output)
         self.assertNotIn("step-result-0", prior["source_message_ids"])
         first = False
         self.at_trigger(output)
         seen.clear()
         next_output = self.engine.compress(output, current_tokens=self.engine.last_result["tokens"])
-        head = engine_module.checkpoint_in(next_output)
+        head = self.head(next_output)
         self.assertTrue(seen)
         self.assertFalse(seen[0])
         self.assertTrue(seen[-1])
@@ -2823,7 +2895,7 @@ class EngineTests(unittest.TestCase):
                 return self.structured_reply({"verified_ids": [names[0]]})
             return self.structured_reply({"items": [self.addition(id="r2", kind="canon", supersedes=[names[-1]])]})
         self.llm.complete_structured = update
-        items = engine_module.checkpoint_in(self.engine.compress(active, force=True))["summary"]["items"]
+        items = self.head(self.engine.compress(active, force=True))["summary"]["items"]
         self.assertEqual(len(items), len(names) + 1)
         self.assertEqual(items[0], prior[0])
         self.assertFalse(set(names[1:]) & {item["id"] for item in items})
@@ -2851,11 +2923,11 @@ class EngineTests(unittest.TestCase):
         self.llm.complete_structured = update
         with self.assertRaisesRegex(protocol.EmberfoldError, "SUMMARY_CAPACITY"):
             self.engine.compress(active, force=True)
-        self.assertEqual(engine_module.checkpoint_in(self.database.active)["summary"]["items"], [prior])
+        self.assertEqual(self.head(self.database.active)["summary"]["items"], [prior])
 
     def test_a_late_failure_keeps_the_portions_already_summarized(self):
         active = self.structured_turn()
-        before = engine_module.checkpoint_in(active)
+        before = self.head(active)
         for failure in ["invalid", "timeout", "provider", "value"]:
             calls = []
             def reply(**kw):
@@ -2875,7 +2947,7 @@ class EngineTests(unittest.TestCase):
                 self.llm.complete_structured = reply
                 output = self.engine.compress(copy.deepcopy(active))
                 self.assertGreater(len(calls), 2)
-                head = engine_module.checkpoint_in(output)
+                head = self.head(output)
                 self.assertEqual([item["id"] for item in head["summary"]["items"]], ["task", "n1", "n2"])
                 self.assertEqual([head["generation"], head["parent_id"]], [before["generation"] + 1, before["id"]])
                 self.assertTrue(self.engine._last_compression_made_progress)
@@ -2883,7 +2955,7 @@ class EngineTests(unittest.TestCase):
                 kept = {row.get("message_uid") for row in output}
                 self.assertLessEqual({row["message_uid"] for row in active if not row.get("_compressed_summary")}, kept | set(head["source_message_ids"]))
                 self.assertIn("step-59", kept)
-                self.engine._run("validate", {"checkpoint": head, "history": self.engine._covered_sources(head, output), "namespace": self.engine.namespace})
+                self.engine._validate_handoff(engine_module.handoff_in(output), output)
 
     def test_a_shortened_payload_without_the_checkpoint_does_not_end_the_turn(self):
         active, _ = self.structured_history()
@@ -2913,7 +2985,7 @@ class EngineTests(unittest.TestCase):
         original = copy.deepcopy(self.database.originals)
         for generation in range(1, 6):
             output = self.engine.compress(messages, force=True)
-            checkpoint = engine_module.checkpoint_in(output)
+            checkpoint = self.head(output)
             self.assertEqual(checkpoint["generation"], generation)
             self.database.commit(output)
             self.engine.on_session_start("session-1", boundary_reason="compression")
@@ -2965,7 +3037,7 @@ class EngineTests(unittest.TestCase):
         self.database.commit([*output, *turns(start=10, count=3)])
         self.engine.on_session_start("session-1", boundary_reason="compression")
         output = self.engine.compress(self.database.active, force=True)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         self.assertTrue({message["message_uid"] for message in current} <= set(checkpoint["source_message_ids"]))
         self.database.commit(output)
         restarted = self.engine.clone_for_agent()
@@ -3083,10 +3155,11 @@ class EngineTests(unittest.TestCase):
         self.database.commit(messages)
         # An older exchange may have been covered in a later pass.
         checkpoint = {"source_message_ids": ["open-call-5", "open-result-5", "open-call-1", "open-result-1"]}
-        records, history = self.engine._covered_history(checkpoint, [])
-        self.assertEqual([row["id"] for row in history], checkpoint["source_message_ids"])
-        self.assertEqual(engine_module.uncertain_attempts(records.values())[0],
-                         ["open-call-1", "open-result-1", "open-call-5", "open-result-5"])
+        with self.engine._history() as stored:
+            history = self.engine._covered_history(checkpoint, [], stored)[1]
+            self.assertEqual([row["id"] for row in history], checkpoint["source_message_ids"])
+            self.assertEqual(engine_module.uncertain_attempts(stored, set(checkpoint["source_message_ids"]).issuperset)[0],
+                             ["open-call-1", "open-result-1", "open-call-5", "open-result-5"])
 
     def test_selective_recall_pairs_parallel_results_once(self):
         records = [
@@ -3094,7 +3167,8 @@ class EngineTests(unittest.TestCase):
             {"role": "tool", "message_uid": "first", "tool_call_id": "a", "effect_disposition": "unknown"},
             {"role": "tool", "message_uid": "second", "tool_call_id": "b", "effect_disposition": "none"},
             {"role": "tool", "message_uid": "third", "tool_call_id": "c", "effect_disposition": "partial"}]
-        ids, details = engine_module.uncertain_attempts(records)
+        with self.index(records) as stored:
+            ids, details = engine_module.uncertain_attempts(stored, lambda ids: True)
         self.assertEqual(ids, ["group", "first", "third"])
         self.assertEqual(details["uncertain_result_ids"], ["first", "third"])
 
@@ -3103,7 +3177,7 @@ class EngineTests(unittest.TestCase):
         self.database.commit(messages)
         self.engine.protect_first_n = 3
         output = self.engine.compress(messages, force=True)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         self.assertIn("open-result-0", checkpoint["source_message_ids"])
         self.assertFalse(any(str(message.get("message_uid")).startswith("open-") for message in output))
         self.assertEqual([span["text"] for span in checkpoint["protected"]], [messages[0]["content"]])
@@ -3114,7 +3188,7 @@ class EngineTests(unittest.TestCase):
         self.engine.on_session_start("session-1", boundary_reason="compression")
         grown = [*copy.deepcopy(self.database.active), *turns(20, 4)]
         self.database.commit(grown)
-        again = engine_module.checkpoint_in(self.engine.compress(grown, force=True))
+        again = self.head(self.engine.compress(grown, force=True))
         self.assertEqual(again["generation"], 2)
         self.assertEqual(again["protected"], checkpoint["protected"])
         recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["open-result-0"]}))
@@ -3140,7 +3214,7 @@ class EngineTests(unittest.TestCase):
         self.database.commit(messages)
         self.engine.protect_first_n = 3
         output = self.engine.compress(messages, force=True)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         self.assertTrue(checkpoint["protected"])
         # One checkpoint message, followed by a user message, leaves Hermes nothing to join.
         self.assertEqual(self.hermes_joined(output), output)
@@ -3152,8 +3226,8 @@ class EngineTests(unittest.TestCase):
             grown = [*self.hermes_joined(self.database.active), *turns(20 * generation, 4)]
             self.database.commit(grown)
             again = self.engine.compress(copy.deepcopy(grown), force=True)
-            self.assertEqual(engine_module.checkpoint_in(again)["generation"], generation)
-            self.assertEqual(engine_module.checkpoint_in(again)["protected"], checkpoint["protected"])
+            self.assertEqual(self.head(again)["generation"], generation)
+            self.assertEqual(self.head(again)["protected"], checkpoint["protected"])
             self.assertEqual(sum(engine_module.WARNING in str(message.get("content")) for message in again), 1)
             self.database.commit(again)
             self.engine.on_session_start("session-1", boundary_reason="compression")
@@ -3164,7 +3238,7 @@ class EngineTests(unittest.TestCase):
         self.engine.protect_first_n = 3
         output = self.engine.compress(messages, force=True)
         record, envelope = engine_module.split_handoff(output[0]["content"])
-        self.assertEqual(envelope["checkpoint"], engine_module.checkpoint_in(output))
+        self.assertEqual(envelope["checkpoint"]["id"], self.head(output)["id"])
         # Plugin commit 11417ef stored the passages in their own assistant message.
         separate = {"role": "assistant", "message_uid": "passages", "content": engine_module.passages(envelope["checkpoint"])}
         stored = [{**output[0], "content": record}, separate, *output[1:], *turns(20, 4)]
@@ -3174,7 +3248,7 @@ class EngineTests(unittest.TestCase):
             with self.subTest(name):
                 self.engine.on_session_start("session-1", boundary_reason="compression")
                 again = self.engine.compress(copy.deepcopy(active), force=True)
-                checkpoint = engine_module.checkpoint_in(again)
+                checkpoint = self.head(again)
                 self.assertEqual(checkpoint["generation"], 2)
                 self.assertNotIn("passages", checkpoint["source_message_ids"])
                 self.assertFalse(any(message.get("message_uid") == "passages" for message in again))
@@ -3190,14 +3264,14 @@ class EngineTests(unittest.TestCase):
         self.database.commit(messages)
         self.engine.protect_first_n = 3
         output = self.engine.compress(messages, force=True)
-        self.assertIn("greeting", engine_module.checkpoint_in(output)["source_message_ids"])
+        self.assertIn("greeting", self.head(output)["source_message_ids"])
         self.assertEqual(self.hermes_joined(output), output)
 
     def test_short_opening_exchange_stays_whole(self):
         messages = self.initial()[1:]
         self.engine.protect_first_n = 3
         output = self.engine.compress(messages, force=True)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         self.assertNotIn("user-0", checkpoint["source_message_ids"])
         self.assertEqual([message for message in output if message.get("message_uid") in {"user-0", "assistant-0"}], messages[:2])
         self.assertEqual([span["message_id"] for span in checkpoint["protected"]], ["user-1"])
@@ -3207,7 +3281,7 @@ class EngineTests(unittest.TestCase):
         messages[0]["content"] = "Pasted reference text. " * 400
         self.database.commit(messages)
         self.engine.protect_first_n = 3
-        checkpoint = engine_module.checkpoint_in(self.engine.compress(messages, force=True))
+        checkpoint = self.head(self.engine.compress(messages, force=True))
         self.assertIn("opening", checkpoint["source_message_ids"])
         self.assertEqual(checkpoint["protected"], [])
 
@@ -3231,7 +3305,7 @@ class EngineTests(unittest.TestCase):
         prompts = []
         complete = self.llm.complete
         with patch.object(self.llm, "complete", side_effect=lambda **kwargs: prompts.append(json.loads(kwargs["messages"][-1]["content"])) or complete(**kwargs)):
-            checkpoint = engine_module.checkpoint_in(self.engine.compress(grown, force=True))
+            checkpoint = self.head(self.engine.compress(grown, force=True))
         self.assertEqual(checkpoint["generation"], 2)
         self.assertIn("open-result-0", checkpoint["source_message_ids"])
         self.assertEqual(checkpoint["protected"][0]["message_id"], "opening")
@@ -3253,7 +3327,7 @@ class EngineTests(unittest.TestCase):
         complete = self.llm.complete
         with patch.object(self.llm, "complete", side_effect=lambda **kwargs: prompts.append(str(kwargs["messages"])) or complete(**kwargs)):
             output = self.engine.compress(messages, force=True)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         self.assertTrue({"user-1", "user-2"} <= set(checkpoint["source_message_ids"]))
         self.assertIn("What does this synthetic chart show?", " ".join(prompts))
         self.assertIn("[image omitted: sha256 " + engine_module.digest(image) + "]", " ".join(prompts))
@@ -3304,7 +3378,7 @@ class EngineTests(unittest.TestCase):
         engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".protected.json"), [span])
         output = self.engine.compress(messages, force=True)
         self.assertTrue(any("😀" in str(message["content"]) for message in output))
-        self.assertEqual(engine_module.checkpoint_in(output)["protected"], [span])
+        self.assertEqual(self.head(output)["protected"], [span])
 
     def test_missing_and_corrupt_sources_do_not_replace_head(self):
         output = self.engine.compress(self.initial(), force=True)
@@ -3355,7 +3429,7 @@ class EngineTests(unittest.TestCase):
     def test_untrusted_text_cannot_impersonate_checkpoint(self):
         messages = self.initial()
         messages[1]["content"] = engine_module.WARNING + engine_module.MARKER + "{}"
-        self.assertIsNone(engine_module.checkpoint_in(messages))
+        self.assertIsNone(self.head(messages))
 
     def test_source_digest_uses_original_rows_not_trimmed_provider_projection(self):
         messages = self.initial()
@@ -3385,7 +3459,7 @@ class EngineTests(unittest.TestCase):
             *_, plan = self.engine._prepare(active, True)
             self.assertEqual(plan["handoff"], marker["content"])
             output = self.engine.compress(active, force=True)
-            self.assertEqual(engine_module.checkpoint_in(output)["generation"], 2)
+            self.assertEqual(self.head(output)["generation"], 2)
             self.assertEqual(active, snapshot)
             for change in ({"message_uid": "wrong"}, {"role": "user"},
                            {"content": marker["content"] + " edited"}):
@@ -3396,14 +3470,14 @@ class EngineTests(unittest.TestCase):
         output = self.engine.compress(self.initial(), force=True)
         self.database.commit(output)
         self.engine.on_session_start("session-1", boundary_reason="compression")
-        parent = engine_module.checkpoint_in(output)
+        parent = self.head(output)
         self.database.commit([*self.database.active, *turns(50, 3)])
         snapshot = copy.deepcopy(self.database.active)
         for message in snapshot:
             message.pop("_compressed_summary", None)
         before = copy.deepcopy(snapshot)
         next_output = self.engine.compress(snapshot, force=True)
-        checkpoint = engine_module.checkpoint_in(next_output)
+        checkpoint = self.head(next_output)
         self.assertEqual(checkpoint["parent_id"], parent["id"])
         self.assertEqual(checkpoint["generation"], 2)
         self.assertEqual(snapshot, before)
@@ -3464,7 +3538,7 @@ class EngineTests(unittest.TestCase):
             detached.compress(messages, force=True)
         self.assertEqual(detached.last_error, "SESSION_UNBOUND")
         detached.bind_session_state(self.database, "session-1")
-        self.assertIsNotNone(engine_module.checkpoint_in(detached.compress(messages, force=True)))
+        self.assertIsNotNone(self.head(detached.compress(messages, force=True)))
 
     def test_automatic_preflight_preserves_unpersisted_current_request(self):
         messages = self.initial()
@@ -3474,7 +3548,7 @@ class EngineTests(unittest.TestCase):
         self.engine.context_length = 16000
         self.engine.settings["trigger_ratio"] = 0.1
         output = self.engine.compress(messages)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         self.assertEqual(output[-1], current)
         self.assertEqual(messages, before)
         self.assertFalse(any(identity.startswith("emberfold-pending-") for identity in checkpoint["source_message_ids"]))
@@ -3502,7 +3576,7 @@ class EngineTests(unittest.TestCase):
         self.engine.context_length = 16000
         self.engine.settings["trigger_ratio"] = 0.1
         output = self.engine.compress(messages)
-        self.assertIsNotNone(engine_module.checkpoint_in(output))
+        self.assertIsNotNone(self.head(output))
         self.assertEqual(output[-1], messages[-1])
         self.assertGreaterEqual(len(counts), 2)
         for params in counts:
@@ -3519,7 +3593,7 @@ class EngineTests(unittest.TestCase):
                 with self.assertRaisesRegex(protocol.EmberfoldError, "REQUEST_TOOLS_UNOBSERVED"):
                     self.engine.compress(messages, force=True)
         self.database.session = {"tool_names": '{"tools":[]}'}
-        self.assertIsNotNone(engine_module.checkpoint_in(self.engine.compress(messages, force=True)))
+        self.assertIsNotNone(self.head(self.engine.compress(messages, force=True)))
 
     def test_unpersisted_current_tool_transaction_retains_host_metadata(self):
         messages = self.initial()
@@ -3543,7 +3617,7 @@ class EngineTests(unittest.TestCase):
         path = next((self.home / "plugin-data/emberfold-hermes").glob("*.head.json"))
         path.write_text("corrupt derived index")
         self.engine.on_session_start("session-1")
-        self.assertEqual(json.loads(path.read_text())["checkpoint_id"], engine_module.checkpoint_in(output)["id"])
+        self.assertEqual(json.loads(path.read_text())["checkpoint_id"], self.head(output)["id"])
 
     def test_final_count_includes_system_tools_and_handoff(self):
         messages = self.initial()
@@ -3625,7 +3699,7 @@ class EngineTests(unittest.TestCase):
     def test_bound_rebuild_intent_only_consumed_after_commit(self):
         output = self.engine.compress(self.initial(), force=True)
         self.database.commit(output)
-        checkpoint = engine_module.checkpoint_in(output)
+        checkpoint = self.head(output)
         path = engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".rebuild.json")
         engine_module.private_json(path, {"expected_head": checkpoint["id"], "settings_sha256": engine_module.digest(self.engine.settings)})
         rebuilt = self.engine.compress(self.database.active, force=True)
@@ -3633,6 +3707,502 @@ class EngineTests(unittest.TestCase):
         self.database.commit(rebuilt)
         self.engine.on_session_start("session-1", boundary_reason="compression")
         self.assertFalse(path.exists())
+
+
+class EndlessChatTests(unittest.TestCase):
+    """One conversation that is compacted again and again and never starts over."""
+    setUp, tearDown, head, hinted = EngineTests.setUp, EngineTests.tearDown, EngineTests.head, EngineTests.hinted
+    structured_reply = staticmethod(EngineTests.structured_reply)
+
+    def start(self):
+        self.database = Store()
+        self.engine.bind_session_state(self.database, "session-1")
+        self.engine.on_session_start("session-1")
+        self.engine.settings.update(summary_max_tokens=2000, recent_exchanges=1)
+        self.engine.protect_first_n, self.engine.protect_last_n = 1, 4
+        self.texts = {}
+        complete = self.llm.complete
+
+        def bounded(**kwargs):
+            # A real summary keeps a limited number of records. Keep the three newest.
+            result = complete(**kwargs)
+            excerpts = json.loads(kwargs["messages"][-1]["content"])["excerpts"]
+            items = [{"id": "item-" + row["message_id"], "kind": "observation", "text": row["text"][:80] or "Recorded tool call.",
+                      "source_message_ids": [row["message_id"]], "historical_status": "historical_unverified",
+                      "epistemic_status": "reported", "supersedes": [], "resolves": []} for row in excerpts[-3:]]
+            result.text = json.dumps({"items": items})
+            return result
+        self.llm.complete = bounded
+
+    def chat(self, number, steps=3):
+        messages = [{"role": "user", "message_uid": f"u{number:06}", "content": f"Request {number}. " * 20}]
+        for step in range(steps):
+            call = f"call-{number}-{step}"
+            messages.append({"role": "assistant", "message_uid": f"a{number:06}-{step}", "content": "", "tool_calls": [
+                {"id": call, "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": f"/{number}/{step}"})}}]})
+            messages.append({"role": "tool", "message_uid": f"t{number:06}-{step}", "tool_call_id": call, "content": f"Result {number}-{step}. " * 30})
+        messages.append({"role": "assistant", "message_uid": f"z{number:06}", "content": f"Done {number}. " * 20})
+        self.texts.update((message["message_uid"], message["content"]) for message in messages)
+        return messages
+
+    def grow(self, first, count, per_pass=3, commit=True):
+        """Adds exchanges and compacts after every few of them, as a host that commits each candidate."""
+        for number in range(first, first + count):
+            view = self.database.append(self.chat(number))
+            if number % per_pass == per_pass - 1:
+                output = self.engine.compress(view, force=True)
+                self.assertTrue(self.engine.last_result["compacted"])
+                if commit:
+                    self.database.commit(output)
+                    self.engine.on_session_start("session-1", boundary_reason="compression")
+
+    def recall(self, *ids):
+        return json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": list(ids)}))
+
+    def assert_recallable(self, ids):
+        for start in range(0, len(ids), 16):
+            recalled = self.recall(*ids[start:start + 16])
+            self.assertEqual({row["message_uid"]: row["content"] for row in recalled.get("messages", [])},
+                             {uid: self.texts[uid] for uid in ids[start:start + 16]}, recalled.get("error"))
+
+    def covered(self):
+        return self.head(self.database.active)["source_message_ids"]
+
+    def sidecar(self):
+        path, = engine_module.data_path(self.home).glob("*.history.sqlite")
+        return path
+
+    def test_a_handoff_and_the_work_per_pass_do_not_grow_with_the_conversation(self):
+        self.start()
+        sizes, payloads, reads, run = [], [], [], self.engine._run
+
+        def measured(operation, payload, **kwargs):
+            payloads[-1] = max(payloads[-1], len(engine_module.canonical(payload)))
+            return run(operation, payload, **kwargs)
+        with patch.object(self.engine, "_run", measured), patch.object(engine_module, "SOURCE_LIMIT", 100):
+            for block in range(6):
+                payloads.append(0)
+                self.database.reads = 0
+                self.grow(block * 6, 6)
+                reads.append(self.database.reads)
+                sizes.append(len(next(row["content"] for row in self.database.active if row.get("_compressed_summary"))))
+        self.assertLess(max(sizes[1:]) - min(sizes[1:]), 200)
+        self.assertLess(max(payloads[1:]), min(payloads[1:]) * 1.1)
+        self.assertLessEqual(max(reads[1:]), min(reads[1:]) + 4)
+        handoff = engine_module.handoff_in(self.database.active)
+        self.assertNotIn("source_message_ids", handoff["checkpoint"])
+        covered = self.covered()
+        self.assertGreater(len(covered), 200)
+        self.assertEqual(handoff["sealed"]["count"], len(covered))
+        self.assert_recallable(covered)
+        live = [row["message_uid"] for row in self.database.active if not row.get("_compressed_summary")]
+        self.assertEqual(self.recall(live[-1]), {"error": "RECALL_SCOPE_DENIED"})
+        self.assertEqual(set(covered) | set(live), set(self.texts))
+
+    def test_a_lost_damaged_or_unusable_index_never_loses_history(self):
+        self.start()
+        self.grow(0, 6)
+        covered = self.covered()
+
+        def verified():
+            sealed = engine_module.handoff_in(self.database.active)["sealed"]
+            with self.engine._history() as history:
+                return history.db.execute("SELECT verified,parent FROM blocks WHERE digest=?", (sealed["digest"],)).fetchone()
+        for name, damage in {"lost": lambda path: path.unlink(), "damaged": lambda path: path.write_bytes(b"not a database" * 500),
+                             "emptied": lambda path: path.write_bytes(b"")}.items():
+            with self.subTest(name):
+                damage(self.sidecar())
+                self.engine.on_session_start("session-1")
+                self.assert_recallable(covered)
+                self.assertEqual(verified(), (1, "0" * 64))
+        connect = sqlite3.connect
+
+        def refused(path, **kwargs):
+            if path != ":memory:":
+                raise sqlite3.OperationalError("disk I/O error")
+            return connect(path, **kwargs)
+        with self.subTest("unusable"), patch.object(sqlite3, "connect", refused):
+            self.engine.on_session_start("session-1")
+            self.assert_recallable(covered[:16])
+            self.grow(6, 3)
+        self.assertGreater(len(self.covered()), len(covered))
+        self.assert_recallable(covered)
+        self.sidecar().unlink()
+        self.grow(9, 3)
+        self.assert_recallable(self.covered())
+        self.assertEqual(verified()[0], 1)
+
+    def test_a_candidate_hermes_never_commits_changes_nothing(self):
+        self.start()
+        self.grow(0, 6)
+        before = self.covered()
+        self.grow(6, 6, commit=False)
+        self.assertEqual(self.covered(), before)
+        self.assertEqual(self.recall("u000006"), {"error": "RECALL_SCOPE_DENIED"})
+        self.engine.on_session_start("session-1")
+        self.grow(12, 3)
+        self.assert_recallable(self.covered())
+        self.assertEqual(set(self.covered()) | {row["message_uid"] for row in self.database.active if not row.get("_compressed_summary")}, set(self.texts))
+
+    def test_deleted_rows_are_noticed_and_changed_sources_are_refused(self):
+        self.start()
+        self.grow(0, 6)
+        covered = self.covered()
+        gone = "t000000-1"
+        self.database.originals = [row for row in self.database.originals if row["message_uid"] != gone]
+        self.assertEqual(self.recall(gone), {"error": "SOURCE_UNAVAILABLE"})
+        self.assert_recallable([uid for uid in covered if uid != gone])
+        next(row for row in self.database.originals if row["message_uid"] == "u000001")["content"] = "Changed."
+        self.assertEqual(self.recall("u000001"), {"error": "SOURCE_UNAVAILABLE"})
+
+    @staticmethod
+    def with_hint(open_handoff, ids):
+        def opened(handoff, history):
+            result = open_handoff(handoff, history)
+            return {**result, "hints": [("read_file", ids)]} if handoff["version"] < 3 else result
+        return opened
+
+    def listed(self, apply=True):
+        path = self.engine._downgrade_path()
+        engine_module.private_json(path, {"version": 1}) if apply else path.unlink()
+
+    def test_a_listed_checkpoint_is_sealed_without_a_summary_call(self):
+        self.start()
+        self.listed()
+        self.grow(0, 15)
+        self.assertEqual(engine_module.handoff_in(self.database.active)["version"], 1)
+        covered, head = self.covered(), self.head(self.database.active)
+        self.listed(False)
+        self.engine.on_session_start("session-1")
+        # A hint from the earlier format keeps its exact sources.
+        with patch.object(self.engine, "_open", self.with_hint(self.engine._open, ["a000001-0", "t000001-0"])):
+            calls, view = self.llm.calls, self.database.append(self.chat(15))
+            limit = self.engine.context_length - self.engine.settings["output_reserve_tokens"] - self.engine.settings["safety_tokens"]
+            size = self.engine._count_rendered(view, {"instructions": "", "tools": []}, True)["tokens"]
+            self.engine.settings["trigger_ratio"] = (size - 200) / limit
+            saved = engine_module.handoff_in(self.database.active)["adapter_policy_sha256"]
+            with patch.object(self.engine, "_verify_policy"), patch.object(engine_module, "checkpoint_settings_digest", return_value=saved):
+                output = self.engine.compress(view)
+                self.assertEqual(self.llm.calls, calls)
+                self.assertEqual(self.engine.last_result["method"], "sealed_history")
+                self.assertLess(self.engine.last_result["tokens"], self.engine.last_result["tokens_before"])
+                self.assertEqual([row for row in output if not row.get("_compressed_summary")], view[1:])
+                self.database.commit(output)
+                self.engine.on_session_start("session-1", boundary_reason="compression")
+        hint, = engine_module.handoff_in(self.database.active)["recall_hints"]
+        recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"detail_id": hint["detail_id"]}))
+        self.assertEqual([row["message_uid"] for row in recalled["messages"]], ["a000001-0", "t000001-0"])
+        self.assertEqual((self.head(self.database.active)["id"], self.head(self.database.active)["summary"]), (head["id"], head["summary"]))
+        self.assertEqual(self.covered(), covered)
+        self.assert_recallable(covered)
+
+    def test_an_earlier_plugin_version_can_take_over_and_hand_back(self):
+        self.start()
+        self.grow(0, 12)
+        covered = self.covered()
+        self.listed()
+        with patch.object(engine_module, "DOWNGRADE_IDS", 40):
+            self.grow(12, 3)
+        handoff = engine_module.handoff_in(self.database.active)
+        listed = handoff["checkpoint"]["source_message_ids"]
+        self.assertIn(handoff["version"], (1, 2))
+        self.assertNotIn("sealed", handoff)
+        self.assertLess(len(listed), len(covered))
+        self.assert_recallable(listed)
+        self.assertEqual(self.recall(covered[1]), {"error": "RECALL_SCOPE_DENIED"})
+        self.grow(15, 3)
+        self.listed(False)
+        self.grow(18, 3)
+        self.assertEqual(engine_module.handoff_in(self.database.active)["version"], 3)
+        self.assertLessEqual(set(covered), set(self.covered()))
+        self.assert_recallable(self.covered())
+
+    def test_other_results_of_a_covered_call_do_not_change_its_checkpoint(self):
+        self.start()
+        self.grow(0, 6)
+        for name, number in (("late", 6), ("undone", 9), ("again", 12)):
+            with self.subTest(name):
+                cited = [mid for mid in engine_module.cited_sources(engine_module.checkpoint_in(self.database.active)) if mid.startswith("t")][-1]
+                original = next(row for row in self.database.originals if row["message_uid"] == cited)
+                extra = {"role": "tool", "message_uid": name, "tool_call_id": original["tool_call_id"], "content": "Another result."}
+                if name == "late":
+                    self.database.originals.append({**extra, "active": 0, "compacted": 0})
+                    self.engine.on_session_start("session-1")
+                    self.assert_recallable(self.covered())
+                else:
+                    view = self.database.append(self.chat(number))
+                    call = view[-2]["tool_call_id"]
+                    self.database.originals.insert(-1, {**extra, "tool_call_id": call, "active": 0, "compacted": 0})
+                    number += 1
+                self.grow(number, 3 - number % 3)
+                self.assertLess(len(next(row["content"] for row in self.database.active if row.get("_compressed_summary"))), 4000)
+                self.assert_recallable(self.covered())
+                self.assertNotIn(name, self.covered())
+
+    def lose_index(self):
+        self.sidecar().unlink()
+        self.engine.on_session_start("session-1")
+
+    def automatic(self, number):
+        """An ordinary pass during a turn. It must never raise."""
+        view = self.database.append(self.chat(number))
+        self.engine.compress(view, current_tokens=40000)
+        self.assertIsNone(self.engine.last_error)
+
+    def undone_result(self, call):
+        """A call of this exchange got a result that the user undid, and then another one."""
+        at = next(index for index, row in enumerate(self.database.originals) if row["message_uid"] == call)
+        self.database.originals.insert(at, {"id": 0, "role": "tool", "message_uid": "undone", "tool_call_id": self.database.originals[at]["tool_call_id"],
+                                            "content": "Interrupted.", "active": 0, "compacted": 0})
+
+    def queue_rebuild(self):
+        head = engine_module.checkpoint_in(self.database.active)
+        engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".rebuild.json"), {
+            "version": 1, "expected_head": head["id"], "settings_sha256": engine_module.digest(self.engine.settings)})
+
+    def protect(self, uid):
+        text = self.texts[uid]
+        span = {"message_id": uid, "source_sha256": hashlib.sha256(text.encode()).hexdigest(), "start": 0, "end": 10, "text": text[:10]}
+        engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".protected.json"), [span])
+
+    def test_an_undone_result_of_a_covered_call_stays_out_of_every_path(self):
+        for path in ("protect", "rebuild", "downgrade", "convert"):
+            with self.subTest(path):
+                self.tearDown()
+                self.setUp()
+                self.start()
+                if path == "convert":
+                    self.listed()
+                self.grow(0, 8)
+                self.database.append(self.chat(8))
+                self.undone_result("t000008-1")
+                self.database.commit(self.engine.compress(self.database.view(), force=True))
+                self.grow(9, 6)
+                if path == "convert":
+                    self.listed(False)
+                elif path == "downgrade":
+                    self.listed()
+                elif path == "rebuild":
+                    self.queue_rebuild()
+                else:
+                    self.protect("t000008-1")
+                self.grow(15, 3)
+                self.automatic(18)
+                self.assertNotIn("undone", self.covered())
+                self.assert_recallable(self.covered())
+
+    def test_recovery_ignores_rows_that_are_no_messages_and_finds_ancestor_rows(self):
+        self.start()
+        self.database.originals.append({"id": 1, "role": "session_meta", "message_uid": "meta", "content": None, "active": 0, "compacted": 1})
+        self.grow(0, 6)
+        covered = self.covered()
+        self.lose_index()
+        self.assert_recallable(covered)
+        # Hermes used to continue a compacted session in a new one, and left the rows of the old one active.
+        for row in self.database.originals:
+            if row["compacted"] and row["message_uid"] in covered:
+                row.update(active=1, compacted=0)
+        self.lose_index()
+        self.assert_recallable(covered)
+        self.assertNotIn("unproven_message_ids", self.recall(*covered[:16]))
+        self.automatic(6)
+
+    def test_recovery_leaves_out_undone_messages_and_labels_what_it_cannot_prove(self):
+        self.start()
+        self.grow(0, 6)
+        kept = [row for row in self.database.active if row["message_uid"].endswith("000005")]
+        self.assertTrue(kept)
+        for row in kept:
+            row.update(active=0, compacted=0)
+            self.database.active.remove(row)
+        covered = self.covered()
+        self.lose_index()
+        self.assertEqual(self.recall("u000005"), {"error": "RECALL_SCOPE_DENIED"})
+        self.assertNotIn("unproven_message_ids", self.recall(covered[1]))
+        next(row for row in self.database.originals if row["message_uid"] == "u000001")["content"] = "Changed."
+        self.assertEqual(self.recall("u000001"), {"error": "SOURCE_UNAVAILABLE"})
+        self.lose_index()
+        self.assertEqual(self.recall("u000001")["unproven_message_ids"], ["u000001"])
+
+    def test_damage_found_during_a_pass_does_not_end_the_turn(self):
+        self.start()
+        self.grow(0, 6)
+        covered, number = self.covered(), 6
+        for table in ("blocks", "entries", "details", "missing"):
+            with self.subTest(table):
+                path = self.sidecar()
+                with contextlib.closing(sqlite3.connect(path)) as index:
+                    if table == "missing":
+                        index.execute("DROP TABLE blocks")
+                        index.commit()
+                    else:
+                        size = index.execute("PRAGMA page_size").fetchone()[0]
+                        page, = index.execute("SELECT rootpage FROM sqlite_master WHERE name=?", (table,)).fetchone()
+                        raw = bytearray(path.read_bytes())
+                        raw[(page - 1) * size:page * size] = b"\xff" * size
+                if table != "missing":
+                    path.write_bytes(raw)
+                self.automatic(number)
+                number += 1
+                self.assert_recallable(covered)
+                self.engine.on_session_start("session-1")
+                self.assert_recallable(covered)
+        really_open = os.open
+
+        def denied(path, *args, **kwargs):
+            if str(path).endswith(".sqlite"):
+                raise PermissionError("denied")
+            return really_open(path, *args, **kwargs)
+        with self.subTest("unwritable"), patch.object(os, "open", denied):
+            with self.engine._history() as history:
+                self.assertGreater(len(history.rows(covered)), 0)
+            self.assert_recallable(covered[:16])
+
+    def test_going_back_a_version_works_with_hints_a_small_window_and_a_lost_index(self):
+        self.start()
+        run = self.engine._run
+
+        def omitting(operation, payload, **kwargs):
+            result = run(operation, payload, **kwargs)
+            if operation == "prepare" and result.get("candidate_checkpoint"):
+                # The worker reports an older observation that no longer fits the summary.
+                result.setdefault("omitted_observations", []).append({"text": "read_file", "source_message_ids": [payload["history"][1]["id"]]})
+            return result
+        with patch.object(self.engine, "_run", omitting):
+            self.grow(0, 24)
+        self.assertTrue(engine_module.handoff_in(self.database.active)["recall_hints"])
+        covered, window = self.covered(), self.engine.context_length
+        self.listed()
+        self.engine.context_length = 4200
+        self.grow(24, 3)
+        handoff = engine_module.handoff_in(self.database.active)
+        self.assertLess(handoff["version"], 3)
+        self.assertLess(len(handoff["checkpoint"]["source_message_ids"]), len(covered))
+        self.assertLess(self.engine.last_result["tokens"], self.engine.last_result["tokens_before"])
+        self.engine.context_length = window
+        self.lose_index()
+        self.listed(False)
+        self.grow(27, 3)
+        self.assertLessEqual(set(covered), set(self.covered()))
+        self.assert_recallable(covered)
+
+    def test_going_back_a_version_does_not_need_the_summarizer(self):
+        self.start()
+        run = self.engine._run
+
+        def omitting(operation, payload, **kwargs):
+            result = run(operation, payload, **kwargs)
+            if operation == "prepare" and result.get("candidate_checkpoint"):
+                result.setdefault("omitted_observations", []).extend(
+                    {"text": "read_file observation " + str(index), "source_message_ids": [message["id"]]}
+                    for index, message in enumerate(payload["history"][1:9]))
+            return result
+        with patch.object(self.engine, "_run", omitting):
+            self.grow(0, 24)
+        before, covered = engine_module.handoff_in(self.database.active), self.covered()
+        self.assertGreater(len(before["recall_hints"]), 20)
+        self.listed()
+        for failure in ("SUMMARY_CAPACITY", "nothing"):
+            with self.subTest(failure):
+                def no_summary(operation, payload, **kwargs):
+                    if operation != "prepare":
+                        return run(operation, payload, **kwargs)
+                    if failure == "nothing":
+                        return {"candidate_checkpoint": None, "tokens": {"input_tokens": 1, "max_input_tokens": 9**9, "method": "estimate"}, "limitations": []}
+                    raise engine_module.EmberfoldError("SUMMARY_CAPACITY: no safe group can be omitted")
+                with patch.object(self.engine, "_run", no_summary):
+                    view = self.database.view()
+                    # Hermes leaves its own marker out of the conversation it sends.
+                    sent = [{key: value for key, value in message.items() if key != "_compressed_summary"} for message in view]
+                    output = self.engine.compress(sent, force=True)
+                self.assertEqual(self.engine.last_result["method"], "listed_history")
+                self.assertLessEqual(sum(len(m.get("content") or "") for m in output), sum(len(m.get("content") or "") for m in view))
+                handoff = engine_module.handoff_in(output)
+                self.assertEqual(handoff["version"], 1)
+                self.assertEqual(handoff["checkpoint"]["summary"], before["checkpoint"]["summary"])
+                self.assertEqual([m.get("message_uid") for m in output if not m.get("_compressed_summary")],
+                                 [m.get("message_uid") for m in view if not m.get("_compressed_summary")])
+        self.database.commit(output)
+        self.engine.on_session_start("session-1")
+        self.assert_recallable(handoff["checkpoint"]["source_message_ids"])
+        self.listed(False)
+        self.grow(24, 3)
+        self.assertLessEqual(set(covered), set(self.covered()))
+        self.assert_recallable(covered)
+
+    def test_session_commands_work_on_a_sealed_conversation(self):
+        self.start()
+        self.grow(0, 12)
+        self.database.close = lambda: None
+        self.database.get_compression_lock_holder = lambda session: None
+        parser = argparse.ArgumentParser()
+        onboarding.configure_parser(parser)
+        state = types.ModuleType("hermes_state")
+        state.SessionDB = lambda read_only: self.database
+
+        def command(*words):
+            args = parser.parse_args(words)
+            if args.emberfold_command == "downgrade" and not args.session:
+                return onboarding._sealed_sessions()
+            return onboarding.session_command(args, types.SimpleNamespace(llm=self.llm))
+
+        def engine(llm):
+            clone = self.engine.clone_for_agent()
+            clone.settings = dict(self.engine.settings)
+            return clone
+        with patch.dict(sys.modules, {"hermes_state": state}), patch.object(onboarding, "EmberfoldEngine", engine), \
+                patch.object(onboarding, "data_path", lambda: engine_module.data_path(self.home)):
+            session = ("--session", "session-1")
+            shown = command("inspect", *session)
+            self.assertEqual((shown["validation"], shown["handoff_version"]), ("passed", 3))
+            self.assertEqual(shown["covered_messages"], len(self.covered()))
+            self.assertEqual(command("recall", *session, "--message-id", "t000002-1")["messages"][0]["content"], self.texts["t000002-1"])
+            self.assertEqual(command("rebuild", *session)["source_messages"], len(self.covered()))
+            self.assertEqual(command("protect", *session, "--message-id", "u000002", "--start", "0", "--end", "7")["source_id"], "u000002")
+            self.assertEqual(command("downgrade"), ["session-1"])
+            self.assertEqual(command("downgrade", *session), {"queued": False, "ready": False, "handoff_version": 3})
+            self.assertFalse(command("downgrade", *session, "--apply")["ready"])
+            self.database.commit(self.engine.compress(self.database.append(self.chat(12)), force=True))
+            self.engine.on_session_start("session-1", boundary_reason="compression")
+            self.assertEqual(engine_module.checkpoint_in(self.database.active)["protected"][-1]["text"], self.texts["u000002"][:7])
+            self.assertTrue(command("downgrade", *session)["ready"])
+            self.assertEqual(command("downgrade"), [])
+            self.assertFalse(command("downgrade", *session, "--cancel")["queued"])
+
+    def test_a_rebuild_reads_a_bounded_part_of_a_long_history(self):
+        self.start()
+        self.grow(0, 15)
+        covered, payloads, run = self.covered(), [], self.engine._run
+
+        def measured(operation, payload, **kwargs):
+            if operation == "rebuild":
+                payloads.append([row["id"] for row in payload["history"]])
+            return run(operation, payload, **kwargs)
+        head = engine_module.checkpoint_in(self.database.active)
+        engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".rebuild.json"), {
+            "version": 1, "expected_head": head["id"], "settings_sha256": engine_module.digest(self.engine.settings)})
+        with patch.object(engine_module, "REBUILD_BYTES", 6000), patch.object(self.engine, "_run", measured):
+            self.database.commit(self.engine.compress(self.database.view(), force=True))
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+        self.assertLess(len(payloads[0]), len(covered) / 2)
+        self.assertIn(covered[-1], payloads[0])
+        self.assertNotIn(covered[1], payloads[0])
+        self.assertLessEqual(set(covered), set(self.covered()))
+        self.assert_recallable(self.covered())
+
+    def test_an_old_sealed_message_can_still_be_protected(self):
+        self.start()
+        self.grow(0, 12)
+        self.assertNotIn("u000001", engine_module.cited_sources(engine_module.checkpoint_in(self.database.active)))
+        opened = self.engine._validate_handoff(engine_module.handoff_in(self.database.active), self.database.active)
+        source = self.engine.protectable(opened, self.database.active, "u000001")
+        self.assertEqual(source["content"], self.texts["u000001"])
+        self.assertIsNone(self.engine.protectable(opened, self.database.active, self.database.active[-1]["message_uid"]))
+        span = {"message_id": "u000001", "source_sha256": hashlib.sha256(source["content"].encode()).hexdigest(), "start": 0, "end": 10, "text": source["content"][:10]}
+        engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".protected.json"), [span])
+        self.grow(12, 6)
+        self.assertEqual(engine_module.checkpoint_in(self.database.active)["protected"][-1:], [span])
+        self.assert_recallable(self.covered())
 
 
 class OnboardingTests(unittest.TestCase):

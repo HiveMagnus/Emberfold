@@ -2,7 +2,7 @@ import { additions, additionsContract, consolidate, consolidation, editInstructi
   fits, makeRoom, settledSize, compactLabels, retainsAddition, requiredSources, packObservations, retainToolTraces, reviewContract, reviewInstructions, updateBatch, updateInstructions, proposeEdits } from './incremental.js';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
-import { prepareContext, rebuildCheckpoint, checkpointDigest, validateCheckpoint, validateSummary, canonical, sha256, tokenEstimate,
+import { prepareContext, rebuildCheckpoint, checkpointDigest, sourceDigest, validateCheckpoint, validateSummary, canonical, sha256, tokenEstimate,
   PrepareRequestSchema, ValidationRequestSchema, SummarySchema,
   type Adapters, type ChatMessage, type PrepareRequest, type PrepareResult, type Summary } from '@hivemagnus/emberfold';
 
@@ -30,11 +30,13 @@ async function callback(method: 'summarize' | 'count' | 'summary_rejected', para
   if (response.id !== sequence) throw new Error('PROTOCOL_ID');
   return response.result;
 }
-const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['prepare', 'rebuild', 'validate', 'count', 'digest']),
+const EnvelopeSchema = z.object({ version: z.literal(1), operation: z.enum(['prepare', 'rebuild', 'validate', 'restate', 'count', 'digest']),
   payload: z.unknown(), provider: z.string().default('hermes'), model: z.string().default('configured'),
   structured: z.boolean().default(false),
   // Give the host a chance to reduce replay before the first summary call.
   check_replay: z.boolean().default(false),
+  /** Whether the handoff will list every source ID. A sealed one lists none. */
+  listed: z.boolean().default(true),
   focus: z.string().max(2000).default(''),
   /** Reasoning text Hermes replays, by message ID. It affects token counts only, never sources, summaries or digests. */
   reasoning: z.record(z.string(), z.string()).default({}),
@@ -183,7 +185,7 @@ const TriggerTolerance = 0.03;
 const LongTurnTarget = 0.82;
 /** How far past its target a pass may go to summarize an exchange whole instead of in steps, as a share of the trigger. */
 const WholeExchangeSlack = 0.017;
-/** What one more source ID costs in the checkpoint, in bytes of ordinary text. */
+/** What one more source ID costs in a checkpoint that lists its sources, in bytes of ordinary text. */
 const SourceIdBytes = 80;
 /** Whether enough of a summary is settled that those records can give way, without rewording others to save space. */
 const canGiveWay = (summary: Summary, budget: number): boolean => settledSize(summary) >= budget * 0.25;
@@ -244,7 +246,7 @@ function wholeExchanges(request: PrepareRequest): { older: Exchange[]; recent: E
  * request itself when the core's own choice applies, and null when too little can be freed to be worth a pass.
  */
 function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reasoning: Record<string, string>,
-  replay: Replay, groups: Group[], finalPass: boolean, projection: Projection, earlier: ReadonlySet<string>, limits: WindowLimits): PrepareRequest | Plan | null {
+  replay: Replay, groups: Group[], finalPass: boolean, projection: Projection, earlier: ReadonlySet<string>, limits: WindowLimits, listed: boolean): PrepareRequest | Plan | null {
   const { input_tokens: measured, max_input_tokens: limit } = preflight.tokens;
   const threshold = limits?.trigger ?? limit * request.policy.trigger_ratio;
   const summarizerInput = request.policy.summarizer_input_tokens;
@@ -264,7 +266,7 @@ function compactionPlan(request: PrepareRequest, preflight: PrepareResult, reaso
     const id = message.id;
     const body = !oneBatch && Object.hasOwn(projection, id) ? { ...projection[id], id } : message;
     const bytes = Buffer.byteLength(canonical(body)) + (oneBatch ? 0 : Buffer.byteLength(reasoning[id] ?? ''));
-    return [id, bytes - (longTurn ? SourceIdBytes : 0)];
+    return [id, bytes - (longTurn && listed ? SourceIdBytes : 0)];
   }));
   const size = (ids: string[]): number => ids.reduce((sum, id) => sum + (sizeById.get(id) ?? 0), 0);
   const { older, recent } = wholeExchanges(request);
@@ -506,7 +508,7 @@ async function prepareInPortions(payload: PrepareRequest, plan: Plan, first: Pre
 
 async function prepare(
   payload: z.infer<typeof PrepareRequestSchema>, adapters: TrackingAdapters, receivedSummary: () => boolean,
-  reasoning: Record<string, string>, replay: Replay, groups: Group[], finalPass: boolean, requests: Map<string, string>, projection: Projection, clock: Clock, earlier: ReadonlySet<string>, limits: WindowLimits, checkReplay: boolean
+  reasoning: Record<string, string>, replay: Replay, groups: Group[], finalPass: boolean, requests: Map<string, string>, projection: Projection, clock: Clock, earlier: ReadonlySet<string>, limits: WindowLimits, checkReplay: boolean, listed: boolean
 ): Promise<unknown> {
   if (payload.dry_run) return prepareContext(payload, adapters);
   const preflight = await prepareContext({ ...payload, dry_run: true }, adapters);
@@ -517,7 +519,7 @@ async function prepare(
   // here without changing that policy or turning automatic planning into a manual pass.
   if (limits && !payload.force && preflight.fits && measured < (limits.continuing ? limits.target + 1 : limits.trigger))
     return { ...preflight, tokens_before: measured, limitations: [] };
-  const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection, earlier, limits);
+  const plan = compactionPlan(payload, preflight, reasoning, replay, groups, finalPass, projection, earlier, limits, listed);
   if (!plan) return { ...preflight, tokens_before: measured, limitations: ['Too little finished work can be summarized yet; messages were left unchanged.'] };
   const chosen = 'chosen' in plan;
   const window = chosen ? plan.request : plan;
@@ -778,11 +780,19 @@ async function main(): Promise<void> {
   } };
   let result: unknown;
   switch (request.operation) {
-    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier, request.window, request.check_replay); break;
+    case 'prepare': result = await prepare(PrepareRequestSchema.parse(request.payload), adapters, () => receivedSummary, request.reasoning, replay, request.groups, request.final_pass, requests, request.projection, clock, earlier, request.window, request.check_replay, request.listed); break;
     case 'rebuild': result = await rebuild(PrepareRequestSchema.parse(request.payload), adapters, replay, request.split, requests); break;
     case 'validate': {
       const payload = ValidationRequestSchema.parse(request.payload);
       result = validateCheckpoint(payload.checkpoint, payload.history, payload.namespace);
+      break;
+    }
+    case 'restate': {
+      // The same checkpoint over the sources given. Its summary and passages must still find all of theirs.
+      const { checkpoint, history, namespace } = ValidationRequestSchema.parse(request.payload);
+      const { checkpoint_sha256: replaced, ...body } = { ...checkpoint, source_sha256: sourceDigest(history) };
+      void replaced;
+      result = validateCheckpoint({ ...body, checkpoint_sha256: checkpointDigest(body) }, history, namespace);
       break;
     }
     case 'count': {

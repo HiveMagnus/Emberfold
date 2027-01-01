@@ -19,7 +19,7 @@ try {
     input: JSON.stringify({ version: 1, operation: 'digest', payload: { synthetic: true } }) + '\n', encoding: 'utf8' }));
   const expected = createHash('sha256').update('{"synthetic":true}').digest('hex');
   if (result.version !== 1 || result.result !== expected) throw new Error('Installed Hermes bridge failed its protocol check');
-  for (const file of ['LICENSE', 'NOTICE', 'plugin.yaml', '__init__.py', 'engine.py', 'onboarding.py', 'protocol.py']) await readFile(join(directory, file));
+  for (const file of ['LICENSE', 'NOTICE', 'plugin.yaml', '__init__.py', 'engine.py', 'history.py', 'onboarding.py', 'protocol.py']) await readFile(join(directory, file));
   console.log('Hermes plugin sidecar verified outside the checkout with exact registry dependencies');
 } finally {
   await rm(directory, { recursive: true, force: true });
