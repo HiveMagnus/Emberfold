@@ -309,7 +309,7 @@ def session_command(args, ctx):
             opened = engine._validate_handoff(handoff, active)
             checkpoint = opened["checkpoint"]
         if args.emberfold_command == "inspect":
-            return {"checkpoint": checkpoint, "earlier_messages": opened["sealed"]["count"], "handoff_version": handoff["version"],
+            return {"checkpoint": checkpoint, "covered_messages": opened["sealed"]["count"] or len(checkpoint["source_message_ids"]), "handoff_version": handoff["version"],
                     "validation": "passed", "originals": "retained"}
         if args.emberfold_command == "downgrade":
             path = engine._downgrade_path()
@@ -324,7 +324,7 @@ def session_command(args, ctx):
             return json.loads(engine.handle_tool_call("emberfold_recall", {"message_ids": args.message_id}))
         if args.emberfold_command == "rebuild":
             if not args.apply:
-                return {"dry_run": True, "model_calls": False, "source_messages": len(checkpoint["source_message_ids"]) + opened["sealed"]["count"], "head": checkpoint["id"],
+                return {"dry_run": True, "model_calls": False, "source_messages": opened["sealed"]["count"] or len(checkpoint["source_message_ids"]), "head": checkpoint["id"],
                         "next": "Use --apply --expected-head HEAD, then /compress in the same session"}
             if args.expected_head != checkpoint["id"]:
                 raise EmberfoldError("REBUILD_HEAD_MISMATCH")

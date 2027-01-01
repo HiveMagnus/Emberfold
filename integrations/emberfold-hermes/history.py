@@ -4,6 +4,7 @@ Hermes keeps every original. This file holds only message IDs, positions, sizes,
 conversation text, and can be rebuilt from the stored messages at any time."""
 import hashlib
 import logging
+import math
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -216,8 +217,9 @@ class History:
             wanted = wanted[count:]
         return found
 
-    def closure(self, uids):
-        """The given messages with every call and result they belong to, in stored order."""
+    def closure(self, uids, last=None):
+        """The given messages with every call and result they belong to, in stored order.
+        With `last`, only messages stored up to that one count, so a result that arrives later changes nothing."""
         known = self.rows(uids, "pos,owner,calls")
         if len(known) != len(set(uids)):
             raise EmberfoldError("SOURCE_UNAVAILABLE: original checkpoint sources are missing")
@@ -226,7 +228,8 @@ class History:
         positions.update(self.rows(owners))
         for part in chunks(owners):
             positions.update(self.db.execute(f"SELECT uid,pos FROM rows WHERE owner IN ({marks(part)})", part))
-        return sorted(positions, key=positions.get)
+        end = math.inf if last is None else positions.get(last, math.inf)
+        return sorted((uid for uid, pos in positions.items() if pos <= end), key=positions.get)
 
     def transaction(self, uid):
         """A call with all of its results as (position, terms, IDs). None while one is missing or there are too many."""
@@ -293,14 +296,14 @@ class History:
             self.db.execute("INSERT OR REPLACE INTO blocks VALUES(?,?,?,?)", (sealed["digest"], parent, sealed["count"], int(verified)))
             self.db.executemany("INSERT OR REPLACE INTO entries VALUES(?,?,?)", [(uid, sealed["digest"], sha) for uid, sha in entries])
 
-    def recover(self, sealed, outside, content_digest):
+    def recover(self, sealed, live, content_digest):
         """Finds the covered messages again from Hermes's own record of what it archived, and proves the result by digest."""
         entries, archived, offset = {}, set(), 0
         while True:
             page = self.read(offset, PAGE)
             for row in page:
                 uid = row.get("message_uid")
-                if row.get("_compressed_summary") or not uid or uid in outside or row["role"] == "system":
+                if row.get("_compressed_summary") or not uid or uid in live or row["role"] == "system":
                     continue
                 if uid not in entries:
                     entries[uid] = content_digest(row)

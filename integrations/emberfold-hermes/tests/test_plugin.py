@@ -3792,7 +3792,7 @@ class EndlessChatTests(unittest.TestCase):
         self.assertNotIn("source_message_ids", handoff["checkpoint"])
         covered = self.covered()
         self.assertGreater(len(covered), 200)
-        self.assertEqual(handoff["sealed"]["count"] + len(engine_module.cited_sources(handoff["checkpoint"])), len(covered), covered[-4:])
+        self.assertEqual(handoff["sealed"]["count"], len(covered))
         self.assert_recallable(covered)
         live = [row["message_uid"] for row in self.database.active if not row.get("_compressed_summary")]
         self.assertEqual(self.recall(live[-1]), {"error": "RECALL_SCOPE_DENIED"})
@@ -3916,6 +3916,28 @@ class EndlessChatTests(unittest.TestCase):
         self.assertLessEqual(set(covered), set(self.covered()))
         self.assert_recallable(self.covered())
 
+    def test_other_results_of_a_covered_call_do_not_change_its_checkpoint(self):
+        self.start()
+        self.grow(0, 6)
+        for name, number in (("late", 6), ("undone", 9), ("again", 12)):
+            with self.subTest(name):
+                cited = [mid for mid in engine_module.cited_sources(engine_module.checkpoint_in(self.database.active)) if mid.startswith("t")][-1]
+                original = next(row for row in self.database.originals if row["message_uid"] == cited)
+                extra = {"role": "tool", "message_uid": name, "tool_call_id": original["tool_call_id"], "content": "Another result."}
+                if name == "late":
+                    self.database.originals.append({**extra, "active": 0, "compacted": 0})
+                    self.engine.on_session_start("session-1")
+                    self.assert_recallable(self.covered())
+                else:
+                    view = self.database.append(self.chat(number))
+                    call = view[-2]["tool_call_id"]
+                    self.database.originals.insert(-1, {**extra, "tool_call_id": call, "active": 0, "compacted": 0})
+                    number += 1
+                self.grow(number, 3 - number % 3)
+                self.assertLess(len(next(row["content"] for row in self.database.active if row.get("_compressed_summary"))), 4000)
+                self.assert_recallable(self.covered())
+                self.assertNotIn(name, self.covered())
+
     def test_session_commands_work_on_a_sealed_conversation(self):
         self.start()
         self.grow(0, 12)
@@ -3941,7 +3963,7 @@ class EndlessChatTests(unittest.TestCase):
             session = ("--session", "session-1")
             shown = command("inspect", *session)
             self.assertEqual((shown["validation"], shown["handoff_version"]), ("passed", 3))
-            self.assertEqual(shown["earlier_messages"] + len(set(shown["checkpoint"]["source_message_ids"])), len(self.covered()))
+            self.assertEqual(shown["covered_messages"], len(self.covered()))
             self.assertEqual(command("recall", *session, "--message-id", "t000002-1")["messages"][0]["content"], self.texts["t000002-1"])
             self.assertEqual(command("rebuild", *session)["source_messages"], len(self.covered()))
             self.assertEqual(command("protect", *session, "--message-id", "u000002", "--start", "0", "--end", "7")["source_id"], "u000002")

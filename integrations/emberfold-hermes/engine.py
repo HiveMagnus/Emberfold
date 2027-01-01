@@ -858,7 +858,8 @@ class EmberfoldEngine(ContextEngine):
             raise EmberfoldError("SOURCE_UNAVAILABLE: original checkpoint sources are missing")
         checkpoint = dict(handoff["checkpoint"])
         if "source_message_ids" not in checkpoint:
-            checkpoint["source_message_ids"] = history.closure(cited_sources(checkpoint) | {handoff["sealed"]["last"]})
+            checkpoint["source_message_ids"] = history.closure(
+                cited_sources(checkpoint) | {handoff["sealed"]["last"]}, handoff["sealed"]["last"])
         details = history.details([hint["detail_id"] for hint in handoff.get("recall_hints", [])])
         hints = [details[hint["detail_id"]] for hint in handoff.get("recall_hints", []) if hint["detail_id"] in details]
         return {**handoff, "checkpoint": checkpoint, "hints": [(terms, ids) for terms, ids in hints]}
@@ -867,9 +868,9 @@ class EmberfoldEngine(ContextEngine):
         """Which ledger blocks this checkpoint stands on. A lost ledger is derived again from Hermes's archive."""
         blocks = history.blocks(opened["sealed"])
         if blocks is None:
-            outside = {message.get("message_uid") for message in (self._conversation() if active is None else active)
-                       if not message.get("_compressed_summary")}
-            history.recover(opened["sealed"], outside | set(opened["checkpoint"]["source_message_ids"]), stored_digest)
+            live = {message.get("message_uid") for message in (self._conversation() if active is None else active)
+                    if not message.get("_compressed_summary")}
+            history.recover(opened["sealed"], live, stored_digest)
             blocks = history.blocks(opened["sealed"])
         return blocks
 
@@ -885,16 +886,16 @@ class EmberfoldEngine(ContextEngine):
         return source and normalize(source)
 
     def _seal(self, checkpoint, parent, blocks, rows, history):
-        """Keeps in the checkpoint only the sources it cites. Every other source moves to the ledger, where recall finds it."""
+        """Keeps in the checkpoint only the sources it cites. The ledger records every covered message, so recall finds the others."""
         covered = checkpoint["source_message_ids"]
         positions = history.rows({*covered, *filter(None, [parent.get("last")])})
         last = max(positions, key=positions.get)
-        keep = history.closure(cited_sources(checkpoint) | {last})
-        derived = set(keep) <= set(covered)
-        if not derived:
-            keep = sorted(covered, key=lambda mid: positions.get(mid, math.inf))
-        kept, known = set(keep), history.sealed(covered, blocks)
-        entries = [(mid, digest(rows[mid])) for mid in covered if mid not in kept and mid not in known]
+        closure = history.closure(cited_sources(checkpoint) | {last}, last)
+        # A call can have another stored result that no checkpoint covers, such as one the user undid. Then the list is written out.
+        keep = [mid for mid in closure if mid in positions]
+        derived = keep == closure
+        known = history.sealed(covered, blocks)
+        entries = [(mid, digest(rows[mid])) for mid in covered if mid not in known]
         checkpoint = self._restate(checkpoint, keep, rows)
         try:
             sealed = history.seal(parent, entries)
