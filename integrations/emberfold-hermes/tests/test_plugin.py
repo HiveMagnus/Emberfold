@@ -4086,6 +4086,50 @@ class EndlessChatTests(unittest.TestCase):
         self.assertLessEqual(set(covered), set(self.covered()))
         self.assert_recallable(covered)
 
+    def test_going_back_a_version_does_not_need_the_summarizer(self):
+        self.start()
+        run = self.engine._run
+
+        def omitting(operation, payload, **kwargs):
+            result = run(operation, payload, **kwargs)
+            if operation == "prepare" and result.get("candidate_checkpoint"):
+                result.setdefault("omitted_observations", []).extend(
+                    {"text": "read_file observation " + str(index), "source_message_ids": [message["id"]]}
+                    for index, message in enumerate(payload["history"][1:9]))
+            return result
+        with patch.object(self.engine, "_run", omitting):
+            self.grow(0, 24)
+        before, covered = engine_module.handoff_in(self.database.active), self.covered()
+        self.assertGreater(len(before["recall_hints"]), 20)
+        self.listed()
+        for failure in ("SUMMARY_CAPACITY", "nothing"):
+            with self.subTest(failure):
+                def no_summary(operation, payload, **kwargs):
+                    if operation != "prepare":
+                        return run(operation, payload, **kwargs)
+                    if failure == "nothing":
+                        return {"candidate_checkpoint": None, "tokens": {"input_tokens": 1, "max_input_tokens": 9**9, "method": "estimate"}, "limitations": []}
+                    raise engine_module.EmberfoldError("SUMMARY_CAPACITY: no safe group can be omitted")
+                with patch.object(self.engine, "_run", no_summary):
+                    view = self.database.view()
+                    # Hermes leaves its own marker out of the conversation it sends.
+                    sent = [{key: value for key, value in message.items() if key != "_compressed_summary"} for message in view]
+                    output = self.engine.compress(sent, force=True)
+                self.assertEqual(self.engine.last_result["method"], "listed_history")
+                self.assertLessEqual(sum(len(m.get("content") or "") for m in output), sum(len(m.get("content") or "") for m in view))
+                handoff = engine_module.handoff_in(output)
+                self.assertEqual(handoff["version"], 1)
+                self.assertEqual(handoff["checkpoint"]["summary"], before["checkpoint"]["summary"])
+                self.assertEqual([m.get("message_uid") for m in output if not m.get("_compressed_summary")],
+                                 [m.get("message_uid") for m in view if not m.get("_compressed_summary")])
+        self.database.commit(output)
+        self.engine.on_session_start("session-1")
+        self.assert_recallable(handoff["checkpoint"]["source_message_ids"])
+        self.listed(False)
+        self.grow(24, 3)
+        self.assertLessEqual(set(covered), set(self.covered()))
+        self.assert_recallable(covered)
+
     def test_session_commands_work_on_a_sealed_conversation(self):
         self.start()
         self.grow(0, 12)

@@ -1558,6 +1558,25 @@ class EmberfoldEngine(ContextEngine):
         rows = {**{mid: normalize(row) for mid, row in history.first_copies(set(sources) - set(rows)).items()}, **rows}
         return {"version": 1, "checkpoint": self._restate(candidate, sources, rows), "covered": set(sources)}
 
+    def _relist_unsummarized(self, messages, kept, request, state, reasoning, limit):
+        """Going back a version must not depend on new work to summarize or on the summarizer. The existing summary stays, and
+        the optional recall hints make room for the list. None when that is not enough: Hermes refuses a request with more text."""
+        def length(view):
+            return sum(len(str(message.get("content") or "")) for message in view)
+        room = DOWNGRADE_IDS
+        position = sum(message["role"] == "system" for message in kept)
+        while True:
+            ledger = self._with_history(lambda history: self._publishable(state["opened"]["checkpoint"], state, {}, history, True, room))
+            record = self._record({**ledger, "adapter_policy_sha256": checkpoint_settings_digest(self.settings), "rebuild_from": None}, [])
+            output = [*kept[:position], record, *kept[position:]]
+            if length(output) <= length(messages):
+                counted = self._count_rendered(output, request, reasoning)
+                if counted["tokens"] <= limit:
+                    return output, ledger["checkpoint"], counted, self._count_rendered(messages, request, reasoning)["tokens"]
+            if not room:
+                return None
+            room = room // 2 if room > 10 else 0
+
     def _published(self, checkpoint, counted, before, limits, started, details, *, automatic):
         self.last_result = {"compacted": True, "tokens": counted["tokens"], "token_method": counted["method"], "tokens_before": before,
                             "generation": checkpoint["generation"], "latency_ms": round((time.monotonic() - started) * 1000),
@@ -1645,8 +1664,28 @@ class EmberfoldEngine(ContextEngine):
                                          "limitations": sorted(self._token_limitations)}, automatic=True)
                         outcome = "prepared"
                         return output
-                result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning,
-                                   handoff=handoff, plan={**plan, "check_replay": probe})
+                restoring = plan["listed"] and not intent and state["opened"] and state["opened"]["sealed"]["count"]
+
+                def unsummarized():
+                    return self._relist_unsummarized(messages, [*systems, *[copy.deepcopy(pending.get(message_id(message), message)) for message in live]],
+                                                     request, state, bool(reasoning), limit)
+                relisted = None
+                try:
+                    result = self._run("rebuild" if intent else "prepare", request, reasoning=reasoning,
+                                       handoff=handoff, plan={**plan, "check_replay": probe})
+                except EmberfoldError:
+                    if not restoring or (relisted := unsummarized()) is None:
+                        raise
+                if relisted is None and restoring and not result.get("replay_overflow") and not result["candidate_checkpoint"]:
+                    relisted = unsummarized()
+                if relisted:
+                    output, checkpoint, counted, size = relisted
+                    self._check_publication(checkpoint_in(active), checkpoint, live, stored_protections)
+                    self._published(checkpoint, counted, size, window_limits(self.settings, self.context_length, budget["output_reserve_tokens"]), started,
+                                    {"method": "listed_history", "recall_hints": 0, "limitations": sorted(self._token_limitations)},
+                                    automatic=not force)
+                    outcome = "prepared"
+                    return output
                 if result.get("replay_overflow"):
                     reduced = self._reduce_replay(messages, active, request, reasoning, limit, stored_protections, started)
                     if reduced is not None:
@@ -1699,12 +1738,11 @@ class EmberfoldEngine(ContextEngine):
                     output = [*systems, self._record(envelope, directory), *tail]
                     return output, self._count_rendered(output, request, bool(reasoning))
 
-                restoring = plan["listed"] and state["opened"] and state["opened"]["sealed"]["count"]
-                room = DOWNGRADE_IDS if restoring else 0
+                room = DOWNGRADE_IDS if plan["listed"] and state["opened"] and state["opened"]["sealed"]["count"] else 0
                 while True:
                     envelope, hints = self._with_history(lambda history: publishable(history, room))
-                    # A list for an earlier version must not use up what this pass has just freed.
-                    if not room or render([])[1]["tokens"] <= min(result["tokens"]["max_input_tokens"], target, (before or math.inf) - 1):
+                    # A list for an earlier version can use what this pass has freed. Hermes refuses a request that grows.
+                    if not room or render([])[1]["tokens"] <= min(result["tokens"]["max_input_tokens"], (before or math.inf) - 1):
                         break
                     room = room // 2 if room > 50 else 0
                 candidate = envelope["checkpoint"]

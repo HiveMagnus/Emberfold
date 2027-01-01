@@ -477,8 +477,11 @@ hermes emberfold downgrade --session SESSION_ID --apply
 
 The first command lists the conversations with a format 3 handoff. After the second, run `/compress` in that
 session and check that `hermes emberfold inspect --session SESSION_ID` reports `handoff_version` 1 or 2. The converted
-handoff lists its sources again, up to the newest 1,500. The older version cannot recall covered messages before those, but Hermes
-keeps them, and 0.6.0 finds them again after you return. Use `--cancel` to stay on the current format.
+handoff lists its sources again, from the newest back, up to 1,500 and as far as the space that this pass frees allows. The older
+version cannot recall covered messages before those, but Hermes keeps them, and 0.6.0 finds them again after you return. When there
+is nothing to summarize or the summarizer fails, the conversion keeps the summary and drops the recall hints instead. If that leaves too little
+room, `/compress` reports the original error and changes nothing. Continue the conversation and run it again before you install the
+older version. Use `--cancel` to stay on the current format.
 
 Versions 0.5.0 to 0.5.2 can open each other's checkpoints and those written by 0.4.0. In those versions a handoff with
 recall hints uses adapter format 2. **Do not install 0.4.0 over sessions with
