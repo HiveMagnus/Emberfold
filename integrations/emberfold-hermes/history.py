@@ -13,6 +13,7 @@ from .protocol import EmberfoldError
 
 VERSION = 1
 PAGE = 5000
+ROLES = frozenset(("user", "assistant", "tool", "system"))
 GAP = 16  # Unneeded rows worth reading to save another query.
 EMPTY = {"count": 0, "digest": "0" * 64}
 TABLES = """
@@ -52,31 +53,48 @@ def marks(values):
     return ",".join("?" * len(values))
 
 
+class IndexFailed(EmberfoldError):
+    """The index failed while it was in use. The same work can be done again with one in memory."""
+
+
+def damaged(error):
+    return isinstance(error, sqlite3.Error) and (not isinstance(error, sqlite3.OperationalError) or str(error).startswith("no such "))
+
+
+def discard(path):
+    """Everything in the file can be derived again from the stored messages."""
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        try:
+            path.with_name(path.name + suffix).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 @contextmanager
 def open_history(path, read, describe):
-    """Yields an up-to-date index. A file that cannot be used is rebuilt, or replaced for this operation by one in memory."""
+    """Yields an up-to-date index. A damaged file is rebuilt. One that cannot be used is replaced for this operation by one in memory."""
     history = None
-    for attempt in (path, path, None):
+    for attempt in (path, path, None) if path else (None,):
         try:
             history = History(attempt, read, describe)
             history.refresh()
             break
-        except sqlite3.Error as error:
+        except (sqlite3.Error, OSError) as error:
             if history:
                 history.close()
                 history = None
             if attempt is None:
                 raise EmberfoldError("STORAGE_UNAVAILABLE: the history index cannot be used") from None
-            if not isinstance(error, sqlite3.OperationalError):
-                # Damaged. Everything in it can be derived again from the stored messages.
-                for suffix in ("", "-journal", "-wal", "-shm"):
-                    path.with_name(path.name + suffix).unlink(missing_ok=True)
+            if damaged(error):
+                discard(path)
             logger.warning("Emberfold history index is being rebuilt (%s)", type(error).__name__)
     try:
         yield history
     except sqlite3.Error as error:
         logger.warning("Emberfold history index failed (%s)", type(error).__name__)
-        raise EmberfoldError("STORAGE_UNAVAILABLE: the history index cannot be used") from None
+        if path and damaged(error):
+            discard(path)
+        raise IndexFailed("STORAGE_UNAVAILABLE: the history index cannot be used") from None
     finally:
         history.close()
 
@@ -87,7 +105,7 @@ class History:
         self.describe = describe
         if path is not None:
             os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
-        self.db = sqlite3.connect(":memory:" if path is None else path, timeout=10, isolation_level=None, check_same_thread=False)
+        self.db = sqlite3.connect(":memory:" if path is None else path, timeout=5, isolation_level=None, check_same_thread=False)
         try:
             with self.change():
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
@@ -122,10 +140,6 @@ class History:
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row and row[0]
 
-    def change_note(self, key, value):
-        with self.change():
-            self.note(key, value)
-
     # -- stored messages -----------------------------------------------------------------
     @staticmethod
     def _key(row):
@@ -147,9 +161,9 @@ class History:
                 request = self.note("request") or None
                 for pos, row in enumerate(page, seen):
                     uid = row.get("message_uid")
-                    if row.get("_compressed_summary") or not isinstance(uid, str) or not uid:
+                    role = row.get("role")
+                    if row.get("_compressed_summary") or not isinstance(uid, str) or not uid or role not in ROLES:
                         continue
-                    role = row["role"]
                     size, calls, terms, uncertain = self.describe(row)
                     owner = None
                     if role == "user":
@@ -259,12 +273,13 @@ class History:
         return found
 
     def sealed(self, uids, blocks):
-        """The content digest of each of these messages that the given blocks cover."""
+        """The content digest of each of these messages that the given blocks cover. None where a recovery could not prove it."""
         found = {}
         for part in chunks(set(uids)):
-            for uid, block, sha in self.db.execute(f"SELECT uid,block,sha256 FROM entries WHERE uid IN ({marks(part)})", part):
+            for uid, block, sha, verified in self.db.execute(
+                    f"SELECT uid,block,sha256,verified FROM entries JOIN blocks ON block=digest WHERE uid IN ({marks(part)})", part):
                 if block in blocks:
-                    found[uid] = sha
+                    found[uid] = sha if verified else None
         return found
 
     def newest_sealed(self, blocks, limit, count=9000):
@@ -298,21 +313,25 @@ class History:
 
     def recover(self, sealed, live, content_digest):
         """Finds the covered messages again from Hermes's own record of what it archived, and proves the result by digest."""
-        entries, archived, offset = {}, set(), 0
+        entries, state, offset = {}, {}, 0
+        end = self.rows([sealed["last"]]).get(sealed["last"], math.inf) if sealed.get("last") else math.inf
         while True:
             page = self.read(offset, PAGE)
-            for row in page:
+            for pos, row in enumerate(page, offset):
                 uid = row.get("message_uid")
-                if row.get("_compressed_summary") or not uid or uid in live or row["role"] == "system":
+                if row.get("_compressed_summary") or not uid or uid in live or row.get("role") not in ROLES - {"system"}:
                     continue
                 if uid not in entries:
+                    if pos > end:
+                        continue
                     entries[uid] = content_digest(row)
-                if row.get("compacted", 1):
-                    archived.add(uid)
+                # The newest copy tells what became of a message. An undone one is neither active nor compacted,
+                # and an active one outside the conversation belongs to an earlier session of the same lineage.
+                state[uid] = bool(row.get("compacted", 1) or row.get("active"))
             offset += len(page)
             if len(page) < PAGE:
                 break
-        found = [(uid, sha) for uid, sha in entries.items() if uid in archived]
+        found = [(uid, sha) for uid, sha in entries.items() if state[uid]]
         verified = len(found) == sealed["count"] and total(EMPTY["digest"], found) == sealed["digest"]
         if not verified:
             logger.warning("Emberfold rebuilt its record of covered messages without an exact match")

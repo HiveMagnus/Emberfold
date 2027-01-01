@@ -20,7 +20,7 @@ from pathlib import Path
 
 from agent.context_engine import ContextEngine
 
-from .history import EMPTY, open_history, total
+from .history import EMPTY, IndexFailed, open_history, total
 from .protocol import EmberfoldError, worker
 
 PLUGIN = "emberfold-hermes"
@@ -841,12 +841,28 @@ class EmberfoldEngine(ContextEngine):
         return self.database.get_messages(self.session_id, include_ancestors=include_inactive,
                                           include_inactive=include_inactive, limit=limit, offset=offset)
 
-    def _history(self):
+    def _history(self, memory=False):
         """Every stored original, reachable without loading them all. None when no store is attached."""
         if not self.session_id or not self._has_store:
             return nullcontext()
-        return open_history(data_path(self.home) / (digest(self.namespace) + ".history.sqlite"),
+        return open_history(None if memory else data_path(self.home) / (digest(self.namespace) + ".history.sqlite"),
                             lambda offset, limit: self._stored_page(True, offset, limit), describe)
+
+    def _with_history(self, work):
+        """Does some work with the index. If the file fails meanwhile, the work is done again with an index in memory."""
+        try:
+            with self._history() as history:
+                return work(history)
+        except IndexFailed:
+            with self._history(memory=True) as history:
+                return work(history)
+
+    def _whole(self, ids, listed, blocks, history):
+        """These messages with their complete tool transactions, as far as the checkpoint covers them.
+        A call can have another stored result that it does not cover, such as one the user undid."""
+        sources = history.closure(ids)
+        allowed = {*listed, *history.sealed(sources, blocks)}
+        return [mid for mid in sources if mid in allowed]
 
     def _open(self, handoff, history):
         """A handoff with its source list. A sealed one names only what it cites, so the rest of the list is derived."""
@@ -876,13 +892,14 @@ class EmberfoldEngine(ContextEngine):
 
     def protectable(self, opened, active, identity):
         """The original of a message whose text can be protected: a covered one, or without a checkpoint one still in the conversation."""
-        with self._history() as history:
+        def find(history):
             if opened:
                 allowed = identity in opened["checkpoint"]["source_message_ids"] or \
                     history.sealed([identity], self._blocks(opened, history, active))
             else:
                 allowed = any(row.get("message_uid") == identity and row["role"] != "system" for row in active)
-            source = history.first_copies([identity]).get(identity) if allowed else None
+            return history.first_copies([identity]).get(identity) if allowed else None
+        source = self._with_history(find)
         return source and normalize(source)
 
     def _seal(self, checkpoint, parent, blocks, rows, history):
@@ -983,9 +1000,10 @@ class EmberfoldEngine(ContextEngine):
 
     def _validate_handoff(self, handoff, messages):
         """Check a handoff against its stored originals. Returns it with its source list."""
-        with self._history() as history:
+        def read(history):
             opened = self._open(handoff, history)
-            sources = self._covered_history(opened["checkpoint"], messages, history)[1]
+            return opened, self._covered_history(opened["checkpoint"], messages, history)[1]
+        opened, sources = self._with_history(read)
         self._run("validate", {"checkpoint": opened["checkpoint"], "history": sources, "namespace": self.namespace})
         return opened
 
@@ -1204,8 +1222,8 @@ class EmberfoldEngine(ContextEngine):
         if not self.namespace:
             raise EmberfoldError("SESSION_UNBOUND")
         active = self._conversation() if active is None else active
-        with self._history() as history:
-            return self._request(messages, force, rebuild, active, self._listed if listed is None else listed, history)
+        listed = self._listed if listed is None else listed
+        return self._with_history(lambda history: self._request(messages, force, rebuild, active, listed, history))
 
     @property
     def _listed(self):
@@ -1214,6 +1232,9 @@ class EmberfoldEngine(ContextEngine):
 
     def _downgrade_path(self):
         return data_path(self.home) / (digest(self.namespace) + ".downgrade.json")
+
+    def _resume_path(self):
+        return data_path(self.home) / (digest(self.namespace) + ".resume.json")
 
     def _reopen(self, opened, extra, rebuild, listed, active, history):
         """Gives the checkpoint the source list this pass works with, and returns it with the matching ledger state."""
@@ -1228,18 +1249,15 @@ class EmberfoldEngine(ContextEngine):
             if digest(body) != checkpoint["checkpoint_sha256"] or digest(sources) != checkpoint["source_sha256"]:
                 raise EmberfoldError("CHECKPOINT_INVALID: source digest mismatch")
             # A conversation that went back to an earlier plugin version continues its ledger.
-            parent = json.loads(history.note("resume") or "null") or dict(EMPTY)
-            blocks = history.blocks(parent)
-            if blocks is None:
-                parent, blocks = dict(EMPTY), set()
+            path = self._resume_path()
+            parent = json.loads(path.read_text()) if path.exists() else {**EMPTY, "last": None}
+            blocks = self._blocks({"sealed": parent}, history, active)
             if not rebuild:
-                checkpoint, sealed, _ = self._seal(checkpoint, parent, blocks, {row["id"]: row for row in sources}, history)
-                opened = {**opened, "version": 3, "checkpoint": checkpoint, "sealed": sealed}
-                blocks = history.blocks(sealed)
-                if blocks is None:
-                    blocks = set()
+                checkpoint, sealed, derived = self._seal(checkpoint, parent, blocks, {row["id"]: row for row in sources}, history)
+                opened = {**opened, "version": 3, "checkpoint": checkpoint, "sealed": sealed, "explicit": not derived}
+                blocks = self._blocks(opened, history, active)
             else:
-                opened = {**opened, "sealed": {**parent, "last": None}}
+                opened = {**opened, "sealed": parent}
         else:
             blocks = self._blocks(opened, history, active)
         # Protected passages and an explicit rebuild need originals that the checkpoint no longer lists.
@@ -1248,9 +1266,9 @@ class EmberfoldEngine(ContextEngine):
             wanted.update(history.sealed(history.newest_sealed(blocks, REBUILD_BYTES), blocks))
         wanted = {mid: sha for mid, sha in wanted.items() if mid not in set(checkpoint["source_message_ids"])}
         if wanted:
-            sources = history.closure({*checkpoint["source_message_ids"], *wanted})
+            sources = self._whole({*checkpoint["source_message_ids"], *wanted}, checkpoint["source_message_ids"], blocks, history)
             rows = {mid: normalize(row) for mid, row in history.first_copies(sources).items()}
-            if any(digest(rows[mid]) != sha for mid, sha in wanted.items()):
+            if any(sha and digest(rows[mid]) != sha for mid, sha in wanted.items()):
                 raise EmberfoldError("SOURCE_UNAVAILABLE: original checkpoint sources changed")
             opened = {**opened, "checkpoint": self._restate(checkpoint, sources, rows)}
         return opened, blocks
@@ -1415,8 +1433,7 @@ class EmberfoldEngine(ContextEngine):
             if checkpoint_in(self._conversation()) != previous:
                 raise EmberfoldError("CHECKPOINT_HEAD_CHANGED")
             if candidate:
-                with self._history() as history:
-                    sources = self._covered_history(candidate, live, history)[1]
+                sources = self._with_history(lambda history: self._covered_history(candidate, live, history)[1])
                 self._run("validate", {"checkpoint": candidate, "history": sources, "namespace": self.namespace})
         if self._has_store and self.home == home_path() and settings_from(read_config()) != self.settings:
             raise EmberfoldError("POLICY_CHANGED: active configuration changed during compaction")
@@ -1516,7 +1533,7 @@ class EmberfoldEngine(ContextEngine):
         except sqlite3.Error as error:
             logger.warning("Emberfold could not save its recall hints (%s)", type(error).__name__)
 
-    def _publishable(self, candidate, state, rows, history, listed):
+    def _publishable(self, candidate, state, rows, history, listed, room):
         """The parts of a handoff that say what the new checkpoint covers, and every ID that recall may return for it."""
         opened, blocks = state["opened"], state["blocks"]
         parent = opened["sealed"] if opened else dict(EMPTY)
@@ -1526,19 +1543,18 @@ class EmberfoldEngine(ContextEngine):
             # The index is in memory for this pass, or was lost since the pass began.
             blocks = self._blocks(opened, history)
         if listed:
-            return self._relisted(candidate, parent, blocks, rows, history)
+            return self._relisted(candidate, parent, blocks, rows, history, room)
         checkpoint, sealed, derived = self._seal(candidate, parent, blocks, rows, history)
         hinted = {mid for _, ids in opened["hints"] for mid in ids} if opened else set()
         covered = {*candidate["source_message_ids"], *history.sealed(hinted, blocks)}
         return {"version": 3, "checkpoint": checkpoint, "sealed": sealed, "explicit": not derived, "covered": covered}
 
-    def _relisted(self, candidate, parent, blocks, rows, history):
+    def _relisted(self, candidate, parent, blocks, rows, history, room):
         """A checkpoint an earlier plugin version can read. It lists as many of the newest covered messages as there is room for."""
         own = candidate["source_message_ids"]
-        history.change_note("resume", canonical({"count": parent["count"], "digest": parent["digest"]}))
-        room = max(0, DOWNGRADE_IDS - len(own))
-        older = [mid for mid in history.newest_sealed(blocks, DOWNGRADE_BYTES, room) if mid not in rows]
-        sources = history.closure({*own, *older})
+        private_json(self._resume_path(), parent)
+        older = history.newest_sealed(blocks, DOWNGRADE_BYTES, room) if room else []
+        sources = self._whole({*own, *older}, own, blocks, history)
         rows = {**{mid: normalize(row) for mid, row in history.first_copies(set(sources) - set(rows)).items()}, **rows}
         return {"version": 1, "checkpoint": self._restate(candidate, sources, rows), "covered": set(sources)}
 
@@ -1622,8 +1638,7 @@ class EmberfoldEngine(ContextEngine):
                     limits = window_limits(self.settings, self.context_length, budget["output_reserve_tokens"])
                     trigger = limits["trigger_tokens"] if limits else limit * self.settings["trigger_ratio"]
                     if not request["force"] and not intent and counted["tokens"] < min(trigger * 0.97, before_conversion["tokens"] * 0.94):
-                        with self._history() as history:
-                            self._save_details(history, opened["hints"])
+                        self._with_history(lambda history: self._save_details(history, opened["hints"]))
                         self._check_publication(checkpoint_in(active), opened["checkpoint"], live, stored_protections)
                         self._published(opened["checkpoint"], counted, before_conversion["tokens"], limits, started,
                                         {"method": "sealed_history", "recall_hints": len(opened["hints"]),
@@ -1666,27 +1681,36 @@ class EmberfoldEngine(ContextEngine):
                         message_id(message) for message in live if message_id(message) in retained}:
                     raise EmberfoldError("SOURCE_COVERAGE_LOST: the new checkpoint would drop earlier sources")
                 rows = {message["id"]: message for message in [*request["history"], *request["current"]]}
-                with self._history() as history:
-                    ledger = self._publishable(candidate, state, rows, history, plan["listed"])
+                tail = [copy.deepcopy(pending.get(message_id(message), message)) for message in live if message_id(message) in retained]
+                target = plan.get("window", {}).get("target", math.inf)
+
+                def publishable(history, room):
+                    ledger = self._publishable(result["candidate_checkpoint"], state, rows, history, plan["listed"], room)
                     covered = ledger.pop("covered")
                     hints = recall_hints([] if intent else state["opened"]["hints"] if state["opened"] else [], self.namespace,
                                          covered, result.get("omitted_observations", []), rows.values(),
-                                         candidate["source_message_ids"] if plan["listed"] else None)
+                                         ledger["checkpoint"]["source_message_ids"] if plan["listed"] else None)
                     if history and hints:
                         self._save_details(history, [(hint["terms"], hint["ids"]) for hint in hints])
-                envelope = {**ledger, "adapter_policy_sha256": checkpoint_settings_digest(self.settings),
-                            "rebuild_from": before_head if intent else None}
-                candidate = envelope["checkpoint"]
-                tail = [copy.deepcopy(pending.get(message_id(message), message)) for message in live if message_id(message) in retained]
+                    return {**ledger, "adapter_policy_sha256": checkpoint_settings_digest(self.settings),
+                            "rebuild_from": before_head if intent else None}, hints
 
                 def render(directory):
                     output = [*systems, self._record(envelope, directory), *tail]
                     return output, self._count_rendered(output, request, bool(reasoning))
 
+                restoring = plan["listed"] and state["opened"] and state["opened"]["sealed"]["count"]
+                room = DOWNGRADE_IDS if restoring else 0
+                while True:
+                    envelope, hints = self._with_history(lambda history: publishable(history, room))
+                    # A list for an earlier version must not use up what this pass has just freed.
+                    if not room or render([])[1]["tokens"] <= min(result["tokens"]["max_input_tokens"], target, (before or math.inf) - 1):
+                        break
+                    room = room // 2 if room > 50 else 0
+                candidate = envelope["checkpoint"]
                 output, counted = render(hints)
                 # Optional cues must not prevent progress or force another pass just to reach the target.
                 hint_limit = min(result["tokens"]["max_input_tokens"], (before or math.inf) - 1)
-                target = plan.get("window", {}).get("target", math.inf)
                 if hints and counted["tokens"] > min(hint_limit, target):
                     bare, measured = render([])
                     if counted["tokens"] > hint_limit or measured["tokens"] <= target:
@@ -1787,42 +1811,49 @@ class EmberfoldEngine(ContextEngine):
             if not envelope:
                 raise EmberfoldError("RECALL_SCOPE_DENIED")
             opened = self._validate_handoff(envelope, [])
-            details = {}
-            with self._history() as history:
+            def find(history):
+                ids, lookup_id, expand = identities, detail, lookup
                 blocks, listed = self._blocks(opened, history, active), set(opened["checkpoint"]["source_message_ids"])
 
                 def covered(ids):
                     missing = set(ids) - listed
                     return not missing or len(history.sealed(missing, blocks)) == len(missing)
 
-                hinted = {detail_key(self.namespace, terms, ids) for terms, ids in opened["hints"]}
-                if identities and not covered(identities):
+                if ids and not covered(ids):
                     # Resumed Hermes sessions can pin a schema with only message_ids.
                     # A real source always wins. Only expand a single published hint.
-                    if len(identities) != 1 or not identities[0].startswith("@detail:"):
+                    if len(ids) != 1 or not ids[0].startswith("@detail:"):
                         raise EmberfoldError("RECALL_SCOPE_DENIED")
-                    detail = identities[0][len("@detail:"):]
-                    if detail not in hinted:
+                    lookup_id = ids[0][len("@detail:"):]
+                    if lookup_id not in {detail_key(self.namespace, terms, mids) for terms, mids in opened["hints"]}:
                         raise EmberfoldError("RECALL_SCOPE_DENIED")
-                    lookup = True
-                if listing or lookup:
+                    expand = True
+                details = {}
+                if listing or expand:
                     index = detail_index(self.namespace, opened["hints"], history, covered)
                     if listing:
-                        return canonical({"historical_status": "historical_unverified",
-                                          "details": [{"detail_id": key, "terms": terms, "source_count": len(ids)}
-                                                      for key, (terms, ids) in index.items()]})
-                    if detail not in index:
+                        return {"historical_status": "historical_unverified",
+                                "details": [{"detail_id": key, "terms": terms, "source_count": len(mids)}
+                                            for key, (terms, mids) in index.items()]}
+                    if lookup_id not in index:
                         raise EmberfoldError("RECALL_SCOPE_DENIED")
-                    identities = index[detail][1]
-                    if len(identities) > 16:
-                        return canonical({"error": "RECALL_OUTPUT_LIMIT", "message_ids": identities,
-                                          "historical_status": "historical_unverified"})
+                    ids = index[lookup_id][1]
+                    if len(ids) > 16:
+                        return {"error": "RECALL_OUTPUT_LIMIT", "message_ids": ids, "historical_status": "historical_unverified"}
                 if selective:
-                    identities, details = uncertain_attempts(history, covered)
-                sources = history.first_copies(identities)
-                digests = history.sealed(set(identities) - listed, blocks)
-            if set(sources) != set(identities) or any(stored_digest(sources[mid]) != sha for mid, sha in digests.items()):
-                raise EmberfoldError("SOURCE_UNAVAILABLE: a stored original is missing or changed")
+                    ids, details = uncertain_attempts(history, covered)
+                sources, digests = history.first_copies(ids), history.sealed(set(ids) - listed, blocks)
+                if set(sources) != set(ids) or any(sha and stored_digest(sources[mid]) != sha for mid, sha in digests.items()):
+                    raise EmberfoldError("SOURCE_UNAVAILABLE: a stored original is missing or changed")
+                if unproven := [mid for mid, sha in digests.items() if sha is None]:
+                    # The index was lost and Hermes's stored messages no longer match the digest in the handoff.
+                    details = {**details, "unproven_message_ids": unproven}
+                return ids, details, sources, expand
+
+            found = self._with_history(find)
+            if isinstance(found, dict):
+                return canonical(found)
+            identities, details, sources, lookup = found
             messages = [copy.deepcopy(sources[identity]) for identity in identities]
             for message in messages:
                 if selective or lookup:

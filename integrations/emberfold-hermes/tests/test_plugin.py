@@ -1,7 +1,9 @@
 import argparse
+import contextlib
 import copy
 import importlib.util
 import json
+import os
 import sqlite3
 import hashlib
 import sys
@@ -108,10 +110,9 @@ class Store(Database):
         return self.view()
 
     def commit(self, messages):
-        kept = {message.get("message_uid") for message in messages}
         for row in self.active:
-            # A kept message is superseded by its new copy. Everything else becomes compacted history.
-            row.update(active=0, compacted=int(row["message_uid"] not in kept))
+            # Hermes also archives the rows of the messages it keeps, and stores those again.
+            row.update(active=0, compacted=1)
         self.active = []
         self._add([message for message in messages if message["role"] != "system"])
 
@@ -3937,6 +3938,153 @@ class EndlessChatTests(unittest.TestCase):
                 self.assertLess(len(next(row["content"] for row in self.database.active if row.get("_compressed_summary"))), 4000)
                 self.assert_recallable(self.covered())
                 self.assertNotIn(name, self.covered())
+
+    def lose_index(self):
+        self.sidecar().unlink()
+        self.engine.on_session_start("session-1")
+
+    def automatic(self, number):
+        """An ordinary pass during a turn. It must never raise."""
+        view = self.database.append(self.chat(number))
+        self.engine.compress(view, current_tokens=40000)
+        self.assertIsNone(self.engine.last_error)
+
+    def undone_result(self, call):
+        """A call of this exchange got a result that the user undid, and then another one."""
+        at = next(index for index, row in enumerate(self.database.originals) if row["message_uid"] == call)
+        self.database.originals.insert(at, {"id": 0, "role": "tool", "message_uid": "undone", "tool_call_id": self.database.originals[at]["tool_call_id"],
+                                            "content": "Interrupted.", "active": 0, "compacted": 0})
+
+    def queue_rebuild(self):
+        head = engine_module.checkpoint_in(self.database.active)
+        engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".rebuild.json"), {
+            "version": 1, "expected_head": head["id"], "settings_sha256": engine_module.digest(self.engine.settings)})
+
+    def protect(self, uid):
+        text = self.texts[uid]
+        span = {"message_id": uid, "source_sha256": hashlib.sha256(text.encode()).hexdigest(), "start": 0, "end": 10, "text": text[:10]}
+        engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".protected.json"), [span])
+
+    def test_an_undone_result_of_a_covered_call_stays_out_of_every_path(self):
+        for path in ("protect", "rebuild", "downgrade", "convert"):
+            with self.subTest(path):
+                self.tearDown()
+                self.setUp()
+                self.start()
+                if path == "convert":
+                    self.listed()
+                self.grow(0, 8)
+                self.database.append(self.chat(8))
+                self.undone_result("t000008-1")
+                self.database.commit(self.engine.compress(self.database.view(), force=True))
+                self.grow(9, 6)
+                if path == "convert":
+                    self.listed(False)
+                elif path == "downgrade":
+                    self.listed()
+                elif path == "rebuild":
+                    self.queue_rebuild()
+                else:
+                    self.protect("t000008-1")
+                self.grow(15, 3)
+                self.automatic(18)
+                self.assertNotIn("undone", self.covered())
+                self.assert_recallable(self.covered())
+
+    def test_recovery_ignores_rows_that_are_no_messages_and_finds_ancestor_rows(self):
+        self.start()
+        self.database.originals.append({"id": 1, "role": "session_meta", "message_uid": "meta", "content": None, "active": 0, "compacted": 1})
+        self.grow(0, 6)
+        covered = self.covered()
+        self.lose_index()
+        self.assert_recallable(covered)
+        # Hermes used to continue a compacted session in a new one, and left the rows of the old one active.
+        for row in self.database.originals:
+            if row["compacted"] and row["message_uid"] in covered:
+                row.update(active=1, compacted=0)
+        self.lose_index()
+        self.assert_recallable(covered)
+        self.assertNotIn("unproven_message_ids", self.recall(*covered[:16]))
+        self.automatic(6)
+
+    def test_recovery_leaves_out_undone_messages_and_labels_what_it_cannot_prove(self):
+        self.start()
+        self.grow(0, 6)
+        kept = [row for row in self.database.active if row["message_uid"].endswith("000005")]
+        self.assertTrue(kept)
+        for row in kept:
+            row.update(active=0, compacted=0)
+            self.database.active.remove(row)
+        covered = self.covered()
+        self.lose_index()
+        self.assertEqual(self.recall("u000005"), {"error": "RECALL_SCOPE_DENIED"})
+        self.assertNotIn("unproven_message_ids", self.recall(covered[1]))
+        next(row for row in self.database.originals if row["message_uid"] == "u000001")["content"] = "Changed."
+        self.assertEqual(self.recall("u000001"), {"error": "SOURCE_UNAVAILABLE"})
+        self.lose_index()
+        self.assertEqual(self.recall("u000001")["unproven_message_ids"], ["u000001"])
+
+    def test_damage_found_during_a_pass_does_not_end_the_turn(self):
+        self.start()
+        self.grow(0, 6)
+        covered, number = self.covered(), 6
+        for table in ("blocks", "entries", "details", "missing"):
+            with self.subTest(table):
+                path = self.sidecar()
+                with contextlib.closing(sqlite3.connect(path)) as index:
+                    if table == "missing":
+                        index.execute("DROP TABLE blocks")
+                        index.commit()
+                    else:
+                        size = index.execute("PRAGMA page_size").fetchone()[0]
+                        page, = index.execute("SELECT rootpage FROM sqlite_master WHERE name=?", (table,)).fetchone()
+                        raw = bytearray(path.read_bytes())
+                        raw[(page - 1) * size:page * size] = b"\xff" * size
+                if table != "missing":
+                    path.write_bytes(raw)
+                self.automatic(number)
+                number += 1
+                self.assert_recallable(covered)
+                self.engine.on_session_start("session-1")
+                self.assert_recallable(covered)
+        really_open = os.open
+
+        def denied(path, *args, **kwargs):
+            if str(path).endswith(".sqlite"):
+                raise PermissionError("denied")
+            return really_open(path, *args, **kwargs)
+        with self.subTest("unwritable"), patch.object(os, "open", denied):
+            with self.engine._history() as history:
+                self.assertGreater(len(history.rows(covered)), 0)
+            self.assert_recallable(covered[:16])
+
+    def test_going_back_a_version_works_with_hints_a_small_window_and_a_lost_index(self):
+        self.start()
+        run = self.engine._run
+
+        def omitting(operation, payload, **kwargs):
+            result = run(operation, payload, **kwargs)
+            if operation == "prepare" and result.get("candidate_checkpoint"):
+                # The worker reports an older observation that no longer fits the summary.
+                result.setdefault("omitted_observations", []).append({"text": "read_file", "source_message_ids": [payload["history"][1]["id"]]})
+            return result
+        with patch.object(self.engine, "_run", omitting):
+            self.grow(0, 24)
+        self.assertTrue(engine_module.handoff_in(self.database.active)["recall_hints"])
+        covered, window = self.covered(), self.engine.context_length
+        self.listed()
+        self.engine.context_length = 4200
+        self.grow(24, 3)
+        handoff = engine_module.handoff_in(self.database.active)
+        self.assertLess(handoff["version"], 3)
+        self.assertLess(len(handoff["checkpoint"]["source_message_ids"]), len(covered))
+        self.assertLess(self.engine.last_result["tokens"], self.engine.last_result["tokens_before"])
+        self.engine.context_length = window
+        self.lose_index()
+        self.listed(False)
+        self.grow(27, 3)
+        self.assertLessEqual(set(covered), set(self.covered()))
+        self.assert_recallable(covered)
 
     def test_session_commands_work_on_a_sealed_conversation(self):
         self.start()

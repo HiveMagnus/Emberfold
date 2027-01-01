@@ -452,7 +452,8 @@ the original against its digest before returning it.
 
 Hermes's stored messages remain the only source of truth. If the file is missing or damaged, Emberfold builds it
 again from them and proves the result with the digest in the handoff. Only the keywords of existing recall hints are
-lost then; the messages stay recallable by ID. If the file cannot be written, a pass works in memory.
+lost then; the messages stay recallable by ID. If the file cannot be written, a pass works in memory. When the stored
+messages no longer match that digest, recall still returns them and lists the affected ones in `unproven_message_ids`.
 
 The first automatic compaction after an upgrade from 0.5.2 or earlier moves the existing list of sources into that file.
 When this alone frees enough space, the pass finishes without a model call.
