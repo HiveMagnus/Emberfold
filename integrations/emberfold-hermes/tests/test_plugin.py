@@ -75,8 +75,9 @@ class Database:
     def get_session(self, session_id):
         return copy.deepcopy(self.session)
 
-    def get_messages(self, session_id, include_inactive=False, **kwargs):
-        return copy.deepcopy(self.originals if include_inactive else self.active)
+    def get_messages(self, session_id, include_inactive=False, limit=None, offset=0, **kwargs):
+        rows = self.originals if include_inactive else self.active
+        return copy.deepcopy(rows[offset:None if limit is None else offset + limit])
 
     def commit(self, messages):
         self.active = copy.deepcopy(messages)
@@ -338,9 +339,9 @@ class EngineTests(unittest.TestCase):
         def read_rows(session_id, query):
             self.assertEqual(session_id, "cold-leaf")
             self.assertEqual(query.include_lineage, query.view is all_rows)
-            self.assertEqual(query.limit, engine_module.SOURCE_LIMIT + 1)
+            self.assertEqual(query.limit, engine_module.SOURCE_PAGE)
             reads.append(query.view)
-            rows = self.database.get_messages(session_id, include_inactive=query.include_lineage)
+            rows = self.database.get_messages(session_id, include_inactive=query.include_lineage, limit=query.limit, offset=query.offset)
             return [types.SimpleNamespace(as_wire_row=lambda row=row: row) for row in rows]
 
         row = {"tool_names": '{"version":"example","tools":[]}', "system_prompt": "Synthetic system prompt."}
@@ -935,6 +936,54 @@ class EngineTests(unittest.TestCase):
         for options in ({"current_tokens": limit}, {"current_tokens": trigger, "force": True}, {"current_tokens": trigger, "bypass_cooldown": True}):
             with self.subTest(options=options), self.assertRaisesRegex(protocol.EmberfoldError, "PROVIDER_FAILED"):
                 self.engine.compress(messages, **options)
+        self.assertEqual(self.database.active, messages)
+
+    def test_stored_copies_of_messages_do_not_count_toward_the_source_limit(self):
+        # Hermes stores every retained message again when it compacts, with the same ID.
+        active = turns(count=6)
+        self.database.commit(active)
+        first = copy.deepcopy(active[0])
+        for page in (3, 7, 5000):
+            with self.subTest(page=page), patch.object(engine_module, "SOURCE_LIMIT", 60), patch.object(engine_module, "SOURCE_PAGE", page):
+                for generation in range(5):
+                    output = self.engine.compress(copy.deepcopy(active), force=True)
+                    self.assertTrue(self.engine.last_result["compacted"])
+                    active = [*self.adopt(output), *turns(start=100 * page + generation, count=1)]
+                    self.database.active = copy.deepcopy(active)
+                    self.database.originals.extend(copy.deepcopy(active))
+                    self.engine.on_session_start("session-1")
+                self.assertGreater(len(self.database.originals), 60)
+                stored = self.engine._originals()
+                self.assertEqual(len({(row["message_uid"], bool(row.get("_compressed_summary"))) for row in stored}), len(stored))
+                covered = engine_module.checkpoint_in(active)["source_message_ids"]
+                recalled = json.loads(self.engine.handle_tool_call("emberfold_recall", {"message_ids": ["user-0"]}))
+                self.assertIn("user-0", covered)
+                self.assertEqual(recalled["messages"], [first])
+
+    def test_the_first_stored_copy_is_the_source(self):
+        original = {"role": "tool", "message_uid": "result", "tool_call_id": "call", "content": "Exact result."}
+        summary = {"role": "assistant", "message_uid": "result", "content": "Summary.", "_compressed_summary": True}
+        loose = {"role": "user", "content": "Not stored with an ID."}
+        self.database.originals = [summary, original, original | {"content": "Shortened."}, loose, loose, summary]
+        with patch.object(engine_module, "SOURCE_PAGE", 2):
+            self.assertEqual(self.engine._originals(), [summary, original, loose, loose])
+
+    def test_an_oversized_history_does_not_end_a_turn_that_still_fits(self):
+        messages = self.initial()
+        self.at_trigger(messages)
+        limit = self.engine.context_length - self.engine.settings["output_reserve_tokens"] - self.engine.settings["safety_tokens"]
+        for code, patched in (("SOURCE_LIMIT", patch.object(engine_module, "SOURCE_LIMIT", 3)),
+                              ("PROTOCOL_LIMIT", patch.object(protocol, "MAX_BYTES", 100))):
+            with self.subTest(code=code), patched:
+                self.engine._retry_above = 0
+                self.assertIs(self.engine.compress(messages, current_tokens=limit - 1), messages)
+                self.assertEqual(self.engine.last_error, code)
+                self.assertTrue(self.engine._last_compress_aborted)
+                self.assertIn("follow-up session", self.engine._last_summary_error)
+                self.assertFalse(self.engine.should_compress(limit - 1))
+                for options in ({"current_tokens": limit}, {"current_tokens": limit - 1, "force": True}):
+                    with self.assertRaisesRegex(protocol.EmberfoldError, code):
+                        self.engine.compress(messages, **options)
         self.assertEqual(self.database.active, messages)
 
     def test_a_running_turn_is_compacted_step_by_step(self):
