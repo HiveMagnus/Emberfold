@@ -4587,6 +4587,17 @@ class PreparedTests(unittest.TestCase):
             self.engine.on_turn_complete(view)
             self.assertEqual(self.jobs(), [])
 
+    def test_switching_preparation_does_not_block_a_compaction(self):
+        settings = dict(self.engine.settings)
+        check = lambda: self.engine._check_publication(None, None, [], [])
+        with patch.object(engine_module, "home_path", return_value=self.engine.home), patch.object(engine_module, "read_config", return_value={}), \
+                patch.object(engine_module, "load_protections", return_value=[]), patch.object(engine_module, "settings_from") as configured:
+            configured.return_value = {**settings, "prepare_ahead": True}
+            check()
+            configured.return_value = {**settings, "safety_tokens": settings["safety_tokens"] + 1}
+            with self.assertRaisesRegex(engine_module.EmberfoldError, "POLICY_CHANGED"):
+                check()
+
     def test_a_cancelled_compaction_keeps_what_was_prepared(self):
         self.idle(self.talk(0.9))
         kept = self.prepared()

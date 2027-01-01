@@ -1622,7 +1622,9 @@ class EmberfoldEngine(ContextEngine):
             if candidate:
                 sources = self._with_history(lambda history: self._covered_history(candidate, live, history)[1])
                 self._run("validate", {"checkpoint": candidate, "history": sources, "namespace": self.namespace})
-        if self._has_store and self.home == home_path() and settings_from(read_config()) != self.settings:
+        # Whether to prepare ahead says nothing about a checkpoint, so turning it on or off must not refuse one.
+        relevant = lambda settings: {k: v for k, v in settings.items() if k != "prepare_ahead"}
+        if self._has_store and self.home == home_path() and relevant(settings_from(read_config())) != relevant(self.settings):
             raise EmberfoldError("POLICY_CHANGED: active configuration changed during compaction")
 
     def _count_rendered(self, messages, request, reasoning):

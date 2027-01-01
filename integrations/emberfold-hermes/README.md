@@ -494,6 +494,13 @@ conversation and the default of 8192 MiB, that message took 65 seconds instead o
 that `tokenizer_url` shows to have one slot, until you set `prepare_ahead: true` under the plugin's `settings`. First raise `--cache-ram`
 so that it holds the conversation and about 20 summary requests, and check that a message after a prepared compaction still starts quickly.
 
+**llama.cpp with two slots:** the conversation can stay in its own slot, but only if both sides are pinned. Otherwise the server may put the
+conversation in the slot that the summaries use. Set `id_slot: 0` in the `extra_body` of the model provider and `id_slot: 1` in the
+`extra_body` of each auxiliary task, including `auxiliary.emberfold_compression`. In the same measurement, the next message then took 0.4 seconds.
+With `--kv-unified` both slots share `--ctx-size`, so a second slot needs little extra memory, but two large conversations do not fit at once.
+
+The first message after any compaction still reads the shortened conversation again.
+
 ## Upgrade, rollback, and removal
 
 Versions 0.6.0 and 0.7.0 read every earlier handoff and each other's. Their handoffs use adapter format 3, which **0.5.2 and earlier cannot
