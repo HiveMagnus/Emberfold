@@ -8,6 +8,8 @@ import sqlite3
 import hashlib
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from contextlib import ExitStack
@@ -44,6 +46,7 @@ engine_module = sys.modules[spec.name + ".engine"]
 onboarding = sys.modules[spec.name + ".onboarding"]
 protocol = sys.modules[spec.name + ".protocol"]
 history_module = sys.modules[spec.name + ".history"]
+background = sys.modules[spec.name + ".background"]
 
 
 class Summarizer:
@@ -4203,6 +4206,447 @@ class EndlessChatTests(unittest.TestCase):
         self.grow(12, 6)
         self.assertEqual(engine_module.checkpoint_in(self.database.active)["protected"][-1:], [span])
         self.assert_recallable(self.covered())
+
+
+class Cancelled(BaseException):
+    """What Hermes raises from an auxiliary call that its caller cancelled."""
+
+
+class PreparedTests(unittest.TestCase):
+    """The next compaction is prepared between turns, and only used when it still fits the conversation."""
+    tearDown, head, chat, covered = EngineTests.tearDown, EngineTests.head, EndlessChatTests.chat, EndlessChatTests.covered
+    recall, assert_recallable = EndlessChatTests.recall, EndlessChatTests.assert_recallable
+
+    def setUp(self):
+        EngineTests.setUp(self)
+        EndlessChatTests.start(self)
+        self.engine.settings.update(trigger_percent=60, target_percent=50, summarizer_input_tokens=2600)
+        self.engine.context_length = 20000
+        self.number, self.hold, self.holding, self.cancel, local = 0, None, threading.Event(), None, threading.local()
+
+        @contextlib.contextmanager
+        def protection(active=True, cancel_check=None, cancel_event=None):
+            local.cancel = cancel_event
+            yield
+
+        @contextlib.contextmanager
+        def progress(hook):
+            local.streams = callable(hook)
+            yield
+        complete = self.llm.complete
+
+        def cancellable(**kwargs):
+            # From the chosen call on, the model is slow and only a cancellation ends the request.
+            if self.hold is not None and self.llm.calls >= self.hold and getattr(local, "cancel", None):
+                self.holding.set()
+                while not (local.cancel.is_set() and getattr(local, "streams", False)):
+                    time.sleep(0.005)
+                raise Cancelled()
+            return complete(**kwargs)
+        self.llm.complete = cancellable
+        auxiliary = types.ModuleType("agent.auxiliary_client")
+        auxiliary.aux_interrupt_protection, auxiliary.aux_progress_hook = protection, progress
+        for patcher in (patch.dict(sys.modules, {"agent.auxiliary_client": auxiliary}), patch.object(background, "QUIET_SECONDS", 0.02),
+                        patch.object(background, "POLL_SECONDS", 0.02)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        background._turns.clear()
+
+    def size(self, view):
+        request, _, _, _, reasoning, _ = self.engine._prepare(view, False, active=self.database.active)
+        return self.engine._count_rendered(view, request, bool(reasoning))["tokens"]
+
+    def talk(self, share):
+        """Adds exchanges until the request has this share of the trigger."""
+        size = self.size(self.database.view()) if self.database.active else 0
+        while size < 12000 * share:
+            size = self.size(self.database.append(self.chat(self.number)))
+            self.number += 1
+        self.engine.last_prompt_tokens, self.engine.last_completion_tokens = size, 0
+        return self.database.view()
+
+    def jobs(self):
+        return list(background._jobs.values())
+
+    def settle(self):
+        for job in self.jobs():
+            job.thread.join(20)
+            self.assertFalse(job.thread.is_alive())
+
+    def idle(self, view):
+        self.engine.on_turn_complete(view)
+        self.settle()
+
+    def prepared(self):
+        return [json.loads(path.read_text()) for path in engine_module.data_path(self.home).glob("*.prepared.json")]
+
+    def compact(self):
+        view = self.talk(1.0)
+        output = self.engine.compress(view, current_tokens=self.engine.last_prompt_tokens)
+        self.assertIsNone(self.engine.last_error)
+        self.assertTrue(self.engine.last_result["compacted"])
+        return view, output
+
+    def commit(self, output):
+        self.database.commit(output)
+        self.engine.on_session_start("session-1", boundary_reason="compression")
+
+    def test_a_compaction_uses_what_was_prepared_between_turns(self):
+        for _ in range(4):
+            view = self.talk(0.9)
+            before = copy.deepcopy(self.database.originals)
+            self.idle(view)
+            self.assertEqual(self.database.originals, before)
+            self.assertEqual(len(self.prepared()), 1)
+            calls = self.llm.calls
+            view, output = self.compact()
+            self.assertEqual(self.llm.calls, calls)
+            result = self.engine.last_result
+            self.assertEqual((result["method"], result["summarizer_usage"]["calls"]), ("prepared_ahead", 0))
+            self.assertTrue(result["target_reached"], result)
+            self.assertGreater(result["prepared"]["calls"], 0)
+            kept = [message["message_uid"] for message in output if not message.get("_compressed_summary")]
+            self.assertEqual(kept[-4:], [message["message_uid"] for message in view][-4:])
+            self.assertEqual(len(self.prepared()), 1)
+            self.commit(output)
+            self.assertEqual(self.prepared(), [])
+            self.assert_recallable(self.covered())
+            self.assertEqual({*self.covered(), *kept}, {row["message_uid"] for row in self.database.originals if not row.get("_compressed_summary")})
+            # The new checkpoint makes the used result obsolete.
+            calls = self.llm.calls
+            self.compact()
+            self.assertGreater(self.llm.calls, calls)
+            self.assertEqual(self.prepared(), [])
+
+    def test_a_prepared_result_is_dropped_when_anything_it_depends_on_changed(self):
+        def edit():
+            sources = self.prepared()[0]["sources"]
+            for row in [*self.database.active, *self.database.originals]:
+                if row["message_uid"] in sources and row["role"] == "assistant" and not row.get("tool_calls"):
+                    row["content"] = "Rewritten."
+
+        def undo():
+            covered = set(self.prepared()[0]["sources"])
+            last = max(index for index, row in enumerate(self.database.active) if row["message_uid"] in covered)
+            last = max(index for index, row in enumerate(self.database.active[:last + 1]) if row["role"] == "user")
+            for row in self.database.active[last:]:
+                row.update(active=0, compacted=0)
+            del self.database.active[last:]
+
+        def settings():
+            self.engine.settings["summary_max_tokens"] = 1900
+
+        def protect():
+            uid = next(uid for uid in self.prepared()[0]["sources"] if uid.startswith("u"))
+            text = self.texts[uid]
+            engine_module.private_json(engine_module.data_path(self.home) / (engine_module.digest(self.engine.namespace) + ".protected.json"),
+                                       [{"message_id": uid, "source_sha256": hashlib.sha256(text.encode()).hexdigest(), "start": 0, "end": 10, "text": text[:10]}])
+
+        def damage():
+            path, = engine_module.data_path(self.home).glob("*.prepared.json")
+            path.write_text(path.read_text()[:100])
+        for change in (edit, undo, settings, protect, damage):
+            with self.subTest(change.__name__):
+                self.tearDown()
+                self.setUp()
+                self.idle(self.talk(0.9))
+                self.assertEqual(len(self.prepared()), 1)
+                change()
+                calls = self.llm.calls
+                _, output = self.compact()
+                self.assertGreater(self.llm.calls, calls)
+                self.assertNotEqual(self.engine.last_result.get("method"), "prepared_ahead")
+                self.assertTrue(engine_module.handoff_in(output))
+
+    def test_a_result_that_cannot_be_published_gives_way_to_an_ordinary_pass(self):
+        self.idle(self.talk(0.9))
+        path, = engine_module.data_path(self.home).glob("*.prepared.json")
+        prepared = json.loads(path.read_text())
+        prepared["result"]["candidate_checkpoint"]["summary"]["items"][0]["source_message_ids"] = ["unknown"]
+        path.write_text(json.dumps(prepared))
+        calls = self.llm.calls
+        _, output = self.compact()
+        self.assertGreater(self.llm.calls, calls)
+        self.assertEqual(self.prepared(), [])
+        self.commit(output)
+        self.assert_recallable(self.covered())
+
+    def test_a_new_turn_stops_the_job_at_once_and_keeps_finished_portions(self):
+        self.hold = 2
+        view = self.talk(0.9)
+        self.engine.on_turn_complete(view)
+        self.assertTrue(self.holding.wait(20))
+        job, = self.jobs()
+        started = time.monotonic()
+        self.engine.observe_turn_start(session_id="session-1")
+        job.thread.join(20)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.jobs(), [])
+        part, = self.prepared()
+        self.assertGreater(len(part["sources"]), 0)
+        self.hold = None
+        self.idle(view)
+        whole, = self.prepared()
+        self.assertLess(set(part["sources"]), set(whole["sources"]))
+        calls = self.llm.calls
+        _, output = self.compact()
+        self.assertEqual((self.llm.calls, self.engine.last_result["method"]), (calls, "prepared_ahead"))
+        self.commit(output)
+        self.assertLessEqual(set(whole["sources"]), set(self.covered()))
+        self.assert_recallable(self.covered())
+
+    def test_a_job_stopped_in_its_first_portion_leaves_nothing_behind(self):
+        self.hold = 0
+        self.engine.on_turn_complete(self.talk(0.9))
+        self.assertTrue(self.holding.wait(20))
+        job, = self.jobs()
+        self.engine.observe_turn_start(session_id="session-1")
+        job.thread.join(20)
+        self.assertEqual(self.prepared(), [])
+        self.hold = None
+        self.compact()
+
+    def test_a_compaction_stops_the_job_and_continues_from_its_result(self):
+        self.hold = 4
+        self.engine.on_turn_complete(self.talk(0.9))
+        self.assertTrue(self.holding.wait(20))
+        calls = self.llm.calls
+        self.compact()
+        self.assertEqual((self.llm.calls, self.engine.last_result["method"], self.jobs()), (calls, "prepared_ahead", []))
+
+    def test_a_job_waits_while_the_model_works_for_someone_else(self):
+        load = [(1.0, 0.0)]
+        self.engine.settings["tokenizer_url"] = "http://127.0.0.1:9"
+        self.config["auxiliary"] = {"compression": {"base_url": "http://127.0.0.1:9/v1"}}
+        self.engine.config["auxiliary"] = self.config["auxiliary"]
+        with patch.object(background, "server_load", side_effect=lambda *_: load[0]), \
+                patch.object(engine_module, "measured_tokens", side_effect=ValueError("no tokenizer")):
+            calls = self.llm.calls
+            self.engine.on_turn_complete(self.talk(0.9))
+            time.sleep(0.3)
+            self.assertEqual(self.llm.calls, calls)
+            self.hold, load[0] = calls + 1, (0.0, 0.0)
+            self.assertTrue(self.holding.wait(20))
+            # Another request now waits behind this one. The job steps back and starts again once the model is free.
+            self.holding.clear()
+            load[0] = (1.0, 1.0)
+            time.sleep(0.3)
+            self.assertFalse(self.holding.is_set())
+            self.assertEqual(len(self.jobs()), 1)
+            self.hold, load[0] = None, (0.0, 0.0)
+            self.settle()
+        self.assertEqual(len(self.prepared()), 1)
+
+    def test_other_model_work_only_interrupts_a_job(self):
+        self.hold = 0
+        self.engine.on_turn_complete(self.talk(0.9))
+        self.assertTrue(self.holding.wait(20))
+        self.hold = None
+        self.engine.observe_auxiliary_call(aux_task="emberfold_compression")
+        self.assertFalse(self.jobs()[0].is_set())
+        self.engine.observe_auxiliary_call(aux_task="title_generation")
+        self.settle()
+        self.assertEqual(len(self.prepared()), 1)
+        # Hermes reviews a finished turn in a fork of the same session.
+        next(engine_module.data_path(self.home).glob("*.prepared.json")).unlink()
+        self.hold = self.llm.calls
+        self.holding.clear()
+        self.engine.on_turn_complete(self.talk(0.95))
+        self.assertTrue(self.holding.wait(20))
+        self.hold = None
+        self.engine.observe_provider_request(session_id="session-1", request={"tools": []})
+        self.assertFalse(self.jobs()[0].over.is_set())
+        self.settle()
+
+    def test_no_job_starts_without_need_or_without_a_way_to_cancel(self):
+        view = self.talk(0.9)
+        tokens = self.engine.last_prompt_tokens
+
+        def refused(**meta):
+            self.engine.on_turn_complete(view, **meta)
+            self.assertEqual(self.jobs(), [])
+        refused(interrupted=True)
+        refused(failed=True)
+        self.engine.last_prompt_tokens = 9000
+        refused()
+        self.engine.last_prompt_tokens = tokens
+        for value in (False, "off"):
+            self.engine.config["compression"] = {"prepare_ahead": value}
+            refused()
+        self.engine.config["compression"] = {}
+        self.engine.settings["prepare_ahead"] = False
+        refused()
+        del self.engine.settings["prepare_ahead"]
+        self.engine.config["compression"] = {}
+        with patch.dict(sys.modules, {"agent.auxiliary_client": types.ModuleType("agent.auxiliary_client")}):
+            refused()
+        self.engine.on_turn_complete(view)
+        self.assertEqual(len(self.jobs()), 1)
+        self.settle()
+
+    def test_interrupted_jobs_continue_where_the_last_one_stopped(self):
+        view = self.talk(0.95)
+        sizes = []
+        for _ in range(12):
+            # Every quiet moment is long enough for two model calls only.
+            self.hold = self.llm.calls + 2
+            self.holding.clear()
+            self.engine.on_turn_complete(view)
+            while self.jobs() and not self.holding.wait(0.01):
+                pass
+            self.engine.observe_turn_start(session_id="session-1")
+            self.settle()
+            sizes.append(len(self.prepared()[0]["sources"]) if self.prepared() else 0)
+            if len(sizes) > 1 and sizes[-1] == sizes[-2] and not self.holding.is_set():
+                break
+        self.assertGreater(len(set(sizes)), 1, sizes)
+        self.assertEqual(sizes, sorted(sizes))
+        claimed = self.prepared()[0]["freed"]
+        self.hold = None
+        generation = (self.head(self.database.active) or {}).get("generation", 0)
+        calls = self.llm.calls
+        _, output = self.compact()
+        self.assertEqual((self.llm.calls, self.engine.last_result["method"]), (calls, "prepared_ahead"))
+        result = self.engine.last_result
+        self.assertLess(result["tokens"], 12000 * 0.95)
+        # The amount recorded over all the jobs is what the conversation really gives up.
+        self.assertAlmostEqual(claimed, result["tokens_before"] - result["tokens"], delta=250)
+        self.commit(output)
+        self.assertEqual(self.head(self.database.active)["generation"], generation + 1)
+        self.assert_recallable(self.covered())
+
+    def test_too_small_a_result_is_not_used_and_an_old_one_is_removed(self):
+        self.idle(self.talk(0.9))
+        path, = engine_module.data_path(self.home).glob("*.prepared.json")
+        engine_module.private_json(path, {**json.loads(path.read_text()), "freed": 100})
+        stale = engine_module.data_path(self.home) / "other.prepared.json"
+        stale.write_text("{}")
+        os.utime(stale, (1, 1))
+        calls = self.llm.calls
+        _, output = self.compact()
+        self.assertGreater(self.llm.calls, calls)
+        self.commit(output)
+        self.assertFalse(stale.exists())
+
+    def test_a_compaction_does_not_wait_for_the_job_of_another_session(self):
+        self.hold = 0
+        self.engine.on_turn_complete(self.talk(0.9))
+        self.assertTrue(self.holding.wait(20))
+        ran = []
+        other = background.start((str(self.home), "session-2"), ran.append, lambda: None)
+        time.sleep(0.1)
+        seen = []
+        with background.foreground((str(self.home), "session-2"), 20):
+            other.thread.join(5)
+            self.assertFalse(other.thread.is_alive())
+            # The first session's job steps back, and stays away for as long as someone waits.
+            self.hold, first = None, self.jobs()[0]
+            deadline = time.monotonic() + 5
+            while background._model.locked() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            calls = self.llm.calls
+            time.sleep(0.2)
+            seen = [background._model.locked(), self.llm.calls - calls, first.thread.is_alive()]
+        self.assertEqual((seen, ran), ([False, 0, True], []))
+        self.settle()
+        self.assertEqual(len(self.prepared()), 1)
+
+    def test_a_job_stays_away_while_a_turn_runs_in_another_session(self):
+        view = self.talk(0.9)
+        self.engine.observe_turn_start(session_id="session-2")
+        calls = self.llm.calls
+        self.engine.on_turn_complete(view)
+        time.sleep(0.2)
+        self.assertEqual((self.llm.calls, len(self.jobs())), (calls, 1))
+        self.engine.observe_turn_end(session_id="session-2")
+        self.settle()
+        self.assertEqual(len(self.prepared()), 1)
+
+    def test_a_job_ends_with_its_session(self):
+        view = self.talk(0.9)
+        self.idle(view)
+        namespace = self.engine.namespace
+        self.engine.on_session_reset()
+        self.assertEqual(self.prepared(), [])
+        for end in ("reset", "end"):
+            self.engine.bind_session_state(self.database, "session-1")
+            self.engine.on_session_start("session-1")
+            self.assertEqual(self.engine.namespace, namespace)
+            self.engine.last_prompt_tokens = 11000
+            self.hold = self.llm.calls + (2 if end == "reset" else 0)
+            self.holding.clear()
+            self.engine.on_turn_complete(view)
+            self.assertTrue(self.holding.wait(20))
+            job, = self.jobs()
+            self.engine.on_session_reset() if end == "reset" else self.engine.on_session_end("session-1", view)
+            job.thread.join(20)
+            self.assertEqual((self.jobs(), self.prepared()), ([], []))
+        for platform in ("cron", "subagent"):
+            self.engine.on_session_start("session-1", platform=platform)
+            self.engine.last_prompt_tokens = 11000
+            self.engine.on_turn_complete(view)
+            self.assertEqual(self.jobs(), [])
+
+    def test_switching_preparation_does_not_block_a_compaction(self):
+        settings = dict(self.engine.settings)
+        check = lambda: self.engine._check_publication(None, None, [], [])
+        with patch.object(engine_module, "home_path", return_value=self.engine.home), patch.object(engine_module, "read_config", return_value={}), \
+                patch.object(engine_module, "load_protections", return_value=[]), patch.object(engine_module, "settings_from") as configured:
+            configured.return_value = {**settings, "prepare_ahead": True}
+            check()
+            configured.return_value = {**settings, "safety_tokens": settings["safety_tokens"] + 1}
+            with self.assertRaisesRegex(engine_module.EmberfoldError, "POLICY_CHANGED"):
+                check()
+
+    def test_a_cancelled_compaction_keeps_what_was_prepared(self):
+        self.idle(self.talk(0.9))
+        kept = self.prepared()
+        self.assertEqual(len(kept), 1)
+        view = self.talk(1.0)
+        calls = self.llm.calls
+        with patch.object(self.engine, "_check_publication", side_effect=engine_module.EmberfoldError("COMPACTION_CANCELLED")):
+            with self.assertRaisesRegex(engine_module.EmberfoldError, "COMPACTION_CANCELLED"):
+                self.engine.compress(view, current_tokens=self.engine.last_prompt_tokens)
+        self.assertEqual((self.prepared(), self.llm.calls), (kept, calls))
+        self.compact()
+        self.assertEqual((self.llm.calls, self.engine.last_result["method"]), (calls, "prepared_ahead"))
+
+    def test_a_server_with_one_slot_needs_an_explicit_setting(self):
+        url = "http://127.0.0.1:9"
+        self.engine.settings["tokenizer_url"] = url
+        self.engine.config["auxiliary"] = {"compression": {"base_url": url + "/v1"}}
+        with patch.object(background, "server_load", return_value=(0.0, 0.0)), patch.object(background, "single_slot", return_value=True), \
+                patch.object(engine_module, "measured_tokens", side_effect=ValueError("no tokenizer")):
+            view, calls = self.talk(0.9), self.llm.calls
+            self.idle(view)
+            self.assertEqual((self.llm.calls, self.prepared()), (calls, []))
+            policy = engine_module.checkpoint_settings_digest(self.engine.settings)
+            self.engine.settings["prepare_ahead"] = True
+            self.assertEqual(engine_module.checkpoint_settings_digest(self.engine.settings), policy)
+            self.idle(view)
+            self.assertEqual(len(self.prepared()), 1)
+        entry = {"plugins": {"entries": {"emberfold-hermes": {"settings": {"prepare_ahead": "yes"}}}}}
+        with self.assertRaisesRegex(engine_module.EmberfoldError, "prepare_ahead"):
+            engine_module.settings_from(entry)
+
+    def test_server_load_reads_llama_cpp_metrics(self):
+        class Opener:
+            body = b"# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing 1\nllamacpp:requests_deferred 2\n"
+
+            def open(self, url, timeout):
+                if self.body is None:
+                    raise engine_module.EmberfoldError("TOKENIZER_REDIRECT_REFUSED")
+                self.url = url
+                return contextlib.closing(types.SimpleNamespace(read=lambda size: self.body, close=lambda: None))
+        opener = Opener()
+        self.assertEqual(background.server_load("http://127.0.0.1:1/", opener), (1.0, 2.0))
+        self.assertEqual(opener.url, "http://127.0.0.1:1/metrics")
+        for body in (b"other 1", None):
+            opener.body = body
+            self.assertIsNone(background.server_load("http://127.0.0.1:1", opener))
+            self.assertFalse(background.single_slot("http://127.0.0.1:1", opener))
+        opener.body = b'{"total_slots": 1}'
+        self.assertTrue(background.single_slot("http://127.0.0.1:1", opener))
 
 
 class OnboardingTests(unittest.TestCase):

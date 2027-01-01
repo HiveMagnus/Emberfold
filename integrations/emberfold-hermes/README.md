@@ -19,7 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This guide covers Hermes plugin 0.6.0, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
+This guide covers Hermes plugin 0.7.0, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
 Node dependency question during installation. If dependencies were skipped, run
@@ -374,7 +374,7 @@ automatic trigger.
 Settings live under `plugins.entries.emberfold-hermes.settings`; setup records
 effective values so changes to built-in compressor settings do not silently
 change an existing Emberfold policy. Available settings include `profile`
-(`general`, `creative`, `reflective`), `trigger_percent`, `target_percent`, legacy `trigger_ratio`, `recent_exchanges`,
+(`general`, `creative`, `reflective`), `trigger_percent`, `target_percent`, `prepare_ahead`, legacy `trigger_ratio`, `recent_exchanges`,
 `protect_first_n`, `protect_last_n`, summarizer input/output/summary token budgets,
 `output_reserve_tokens`, `safety_tokens`, `timeout_seconds`, `max_passes`,
 `require_measured_tokens`, and `tokenizer_url`.
@@ -465,10 +465,46 @@ Hermes has its own limit, `sessions.max_resume_messages` (20,000 by default). It
 session can reach it long before it has that many messages. Hermes then shows less of the older conversation when the
 session is reloaded and refuses some full reloads. It does not affect compaction.
 
+## Preparing between turns
+
+A compaction waits for the summarizer, which can take minutes on a local model. When a reply leaves the conversation at 88% of the
+trigger or more, Emberfold waits five seconds and then prepares the next compaction in the background. The conversation does not change. The
+result is saved in `plugin-data/emberfold-hermes/*.prepared.json`, readable only by its owner. It contains summary text. It is deleted when
+the next compaction is committed, when it no longer fits, when the session is reset, or once it is a week old.
+
+The compaction at the trigger uses the result when every message it covers is unchanged, and the checkpoint, protected passages and settings are the
+same. It then needs no summarizer call, and `last_result.method` is `prepared_ahead`. Otherwise it summarizes as usual. A manual `/compress` always
+summarizes.
+
+The background work gives way to everything else:
+
+- A new turn in the same session ends it. A turn or compaction in another session, and any other model call in this Hermes process, interrupts it.
+- If `tokenizer_url` is the summarizer's llama.cpp server and that server runs with `--metrics`, requests from other programs interrupt it too.
+  Emberfold reads only the number of running and waiting requests.
+- Finished portions are kept. The next quiet moment continues from them.
+
+It needs `trigger_percent` and `target_percent`. The plugin setting `prepare_ahead` turns it on or off. Without that setting it follows Hermes's
+`compression.prepare_ahead`, which is on by default, except on a llama.cpp server with one slot, described below.
+
+A single long turn has no quiet moment, so it still compacts on its own. Scheduled runs and subagents do not prepare anything.
+
+**llama.cpp with one slot:** the summary requests take the slot from the conversation, which the server then keeps in its prompt cache in RAM.
+If that cache is too small, the server drops the conversation and reads it again at the next message. In one measurement with a 214,000 token
+conversation and the default of 8192 MiB, that message took 65 seconds instead of less than one. Emberfold therefore prepares nothing on a server
+that `tokenizer_url` shows to have one slot, until you set `prepare_ahead: true` under the plugin's `settings`. First raise `--cache-ram`
+so that it holds the conversation and about 20 summary requests, and check that a message after a prepared compaction still starts quickly.
+
+**llama.cpp with two slots:** the conversation can stay in its own slot, but only if both sides are pinned. Otherwise the server may put the
+conversation in the slot that the summaries use. Set `id_slot: 0` in the `extra_body` of the model provider and `id_slot: 1` in the
+`extra_body` of each auxiliary task, including `auxiliary.emberfold_compression`. In the same measurement, the next message then took 0.4 seconds.
+With `--kv-unified` both slots share `--ctx-size`, so a second slot needs little extra memory, but two large conversations do not fit at once.
+
+The first message after any compaction still reads the shortened conversation again.
+
 ## Upgrade, rollback, and removal
 
-Version 0.6.0 reads every earlier handoff. Its own handoffs use adapter format 3, which **0.5.2 and earlier cannot
-read**. Before you install an older version, convert each conversation while 0.6.0 is still installed:
+Versions 0.6.0 and 0.7.0 read every earlier handoff and each other's. Their handoffs use adapter format 3, which **0.5.2 and earlier cannot
+read**. Before you install an older version, convert each conversation while this version is still installed:
 
 ```bash
 hermes emberfold downgrade
@@ -478,7 +514,7 @@ hermes emberfold downgrade --session SESSION_ID --apply
 The first command lists the conversations with a format 3 handoff. After the second, run `/compress` in that
 session and check that `hermes emberfold inspect --session SESSION_ID` reports `handoff_version` 1 or 2. The converted
 handoff lists its sources again, from the newest back, up to 1,500 and as far as the space that this pass frees allows. The older
-version cannot recall covered messages before those, but Hermes keeps them, and 0.6.0 finds them again after you return. When there
+version cannot recall covered messages before those, but Hermes keeps them, and this version finds them again after you return. When there
 is nothing to summarize or the summarizer fails, the conversion keeps the summary and drops the recall hints instead. If that leaves too little
 room, `/compress` reports the original error and changes nothing. Continue the conversation and run it again before you install the
 older version. Use `--cancel` to stay on the current format.

@@ -26,6 +26,9 @@ def register(ctx):
     ctx.register_context_engine(engine)
     ctx.register_hook("pre_api_request", engine.observe_request)
     ctx.register_middleware("llm_request", engine.observe_provider_request)
+    ctx.register_hook("pre_llm_call", engine.observe_turn_start)
+    ctx.register_hook("on_session_end", engine.observe_turn_end)
+    ctx.register_hook("pre_auxiliary_call", engine.observe_auxiliary_call)
     ctx.register_cli_command(
         "emberfold", "Set up and inspect Emberfold context continuity", configure_parser,
         handler_fn=lambda args: handle_cli(args, ctx),
