@@ -31,8 +31,9 @@
    then run a bounded synthetic session through the real runtime. Confirm the
    selected engine, healthy service, source recovery, and live code/dependency
    digests. Refresh any existing installation inventory using its normal path.
-8. On a failed acceptance check stop adoption. Previous plugins may reject
-   handoffs with recall hints. Check the [rollback guidance](README.md#upgrade-rollback-and-removal)
+8. On a failed acceptance check stop adoption. Version 0.5.2 and
+   earlier cannot read handoffs written by 0.6.0 until `hermes emberfold downgrade`
+   converts them. Check the [rollback guidance](README.md#upgrade-rollback-and-removal)
    before reinstalling older code. Use `hermes emberfold rollback`,
    restart the same gateway, and verify the previous engine. Keep all subsequent
    messages and retained sources; never restore a stale whole database.

@@ -19,7 +19,7 @@ hermes emberfold setup
 hermes emberfold status --json
 ```
 
-This guide covers Hermes plugin 0.5.2, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
+This guide covers Hermes plugin 0.6.0, which uses Emberfold core 0.11.3. Its summarizer sees each excerpt's role and tool
 calls. The plugin also supports Hermes versions that require explicit
 compression task registration. Pin a reviewed **40-character commit**. Accept Hermes's separate
 Node dependency question during installation. If dependencies were skipped, run
@@ -212,10 +212,9 @@ or establish outcomes. Failed portions and uncovered sources supply no hints.
 Up to 80 recent distinct hints share a 4 KiB directory outside the summary.
 The plugin counts the entire rendered request including the directory. It can
 drop the hints to respect the context limit, preserve progress or reach the
-configured target. Rebuilds derive fresh hints from originals. The Hermes
-adapter reads both the original version 1 handoff and version 2 with hints.
-The core checkpoint schema stays the same. Older plugins cannot open a
-version 2 handoff. Check [rollback compatibility](#upgrade-rollback-and-removal)
+configured target. Rebuilds derive fresh hints from originals. The core
+checkpoint schema stays the same. Older plugins cannot open a
+version 3 handoff. Check [rollback compatibility](#upgrade-rollback-and-removal)
 before changing versions.
 
 A large pass runs in portions, oldest first. Each portion ends with a complete checkpoint.
@@ -294,8 +293,7 @@ pass `{"detail_id":"0123456789ab"}` with an ID from the handoff, or use
 complete tool transactions. If a hint cites only part of an older transaction,
 the list can also show up to 32 such transactions with their companion calls
 and results. Each transaction is limited to 32 messages. Each inline row has
-the form `[detail_id, keywords, positions]`. In the listing, the `at` positions
-start at 1 in the checkpoint's `source_message_ids`. The transaction list works
+the form `[detail_id, keywords]`. The transaction list works
 on older checkpoints too. A detail lookup returns the unverified sources
 without reasoning, or their IDs for smaller requests if the output would
 exceed the limits. When a session still advertises the old tool schema, a
@@ -412,8 +410,8 @@ that many messages. A longer opening exchange is summarized like any other, and 
 user request (up to 4,000 characters) stays in the handoff as an exact passage. Historical sources require Hermes's
 durable `message_uid`. During automatic preflight, an unpersisted current exchange
 remains exact and outside checkpoint sources; temporary protocol identities never
-enter the transcript. Compression is bounded to 10,000 different source messages
-(stored copies of a message count once), 16 MiB protocol messages, 600 seconds maximum, and the configured summarization work limit.
+enter the transcript. The length of a conversation is not limited: see [endless conversations](#endless-conversations). One pass is bounded to
+10,000 messages in the conversation itself, 16 MiB protocol messages, 600 seconds maximum, and the configured summarization work limit.
 The configured deadline spans preparation, model and tokenizer calls, counting
 the final handoff, and checkpoint validation.
 Externally owned `codex_app_server` context is not supported. Before the first
@@ -440,9 +438,48 @@ Private state uses Hermes's profile-scoped `plugin-data/emberfold-hermes`, outsi
 the installation tree. It survives plugin updates/removal. No provider credentials,
 transcripts, or operational inventories belong in the public repository.
 
+## Endless conversations
+
+Some Hermes clients keep one permanent session and compact it again and again. The handoff and the work of
+each pass stay about the same size however long such a session becomes.
+
+A handoff carries the summary, its citations and exact passages, and a count and digest of every earlier message
+it covers. It does not list those messages. The checkpoint itself keeps the sources its summary cites, with the
+complete tool transactions they belong to, and each pass validates those. All other covered messages are recorded
+in `plugin-data/emberfold-hermes/*.history.sqlite`. That file holds message IDs, positions, sizes, tool names,
+digests and hint keywords, but no message text. `emberfold_recall` uses it to find any covered message, and checks
+the original against its digest before returning it.
+
+Hermes's stored messages remain the only source of truth. If the file is missing or damaged, Emberfold builds it
+again from them and proves the result with the digest in the handoff. Only the keywords of existing recall hints are
+lost then; the messages stay recallable by ID. If the file cannot be written, a pass works in memory.
+
+The first automatic compaction after an upgrade from 0.5.2 or earlier moves the existing list of sources into that file.
+When this alone frees enough space, the pass finishes without a model call.
+
+An explicit rebuild reads the cited sources and the newest covered messages again, up to 1 MiB of text. Older messages
+stay covered and recallable, but are not summarized again.
+
+Hermes has its own limit, `sessions.max_resume_messages` (20,000 by default). It counts stored copies, so a permanent
+session can reach it long before it has that many messages. Hermes then shows less of the older conversation when the
+session is reloaded and refuses some full reloads. It does not affect compaction.
+
 ## Upgrade, rollback, and removal
 
-Versions 0.5.0 to 0.5.2 can open each other's checkpoints and those written by 0.4.0. A new handoff with
+Version 0.6.0 reads every earlier handoff. Its own handoffs use adapter format 3, which **0.5.2 and earlier cannot
+read**. Before you install an older version, convert each conversation while 0.6.0 is still installed:
+
+```bash
+hermes emberfold downgrade
+hermes emberfold downgrade --session SESSION_ID --apply
+```
+
+The first command lists the conversations with a format 3 handoff. After the second, run `/compress` in that
+session and check that `hermes emberfold inspect --session SESSION_ID` reports `handoff_version` 1 or 2. The converted
+handoff lists its sources again, up to the newest 1,500. The older version cannot recall covered messages before those, but Hermes
+keeps them, and 0.6.0 finds them again after you return. Use `--cancel` to stay on the current format.
+
+Versions 0.5.0 to 0.5.2 can open each other's checkpoints and those written by 0.4.0. In those versions a handoff with
 recall hints uses adapter format 2. **Do not install 0.4.0 over sessions with
 format 2 handoffs.** It cannot read them. It also rejects the new percentage
 settings. To leave Emberfold, switch to the previous Hermes engine using the

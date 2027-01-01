@@ -1,5 +1,16 @@
 # Changelog
 
+## Hermes Plugin 0.6.0
+
+- A conversation can be compacted without end. The handoff used to list the ID of every message it ever covered. In a long session that list became the largest part of the context and grew with each pass. The handoff now carries a count and a digest instead, and its size no longer depends on the length of the conversation.
+- Each pass reads and validates only the messages the summary cites and those still in the conversation. The limit of 10,000 source messages and the growth toward the 16 MiB protocol limit no longer apply to stored history.
+- Recall still returns any covered message exactly. A local index without message text finds it, and its digest is checked before it is returned. A lost or damaged index is rebuilt from Hermes's stored messages.
+- The first automatic pass on an existing session moves its list into the index. It finishes in seconds, without a model call, when that frees enough space.
+- An explicit rebuild reads at most 1 MiB of earlier text, newest first. Older messages stay covered.
+- `list_details` no longer returns positions in the list of sources.
+- New handoffs use adapter format 3. Version 0.6.0 reads all earlier formats, but **0.5.2 and earlier cannot read format 3**. `hermes emberfold downgrade` converts a conversation back first. See the [upgrade and rollback guide](integrations/emberfold-hermes/README.md#upgrade-rollback-and-removal).
+- The summary limit, the settings and the core (0.11.3) are unchanged.
+
 ## Hermes Plugin 0.5.2
 
 - Long sessions keep compacting. Hermes stores every retained message again at each compaction, and Emberfold counted those copies toward its limit of 10,000 source rows. A session with far fewer messages could reach the limit, after which every pass failed with `SOURCE_LIMIT` and ended the turn. The limit now counts different messages. The first stored copy stays the source, as before.

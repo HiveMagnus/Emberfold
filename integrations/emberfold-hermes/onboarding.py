@@ -11,14 +11,14 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 
 from .engine import (EmberfoldEngine, PLUGIN, TASK, auxiliary_route, canonical, checkpoint_in,
-                     data_path, digest, home_path, load_protections, measured_tokens, normalize, private_json,
+                     data_path, digest, handoff_in, home_path, load_protections, measured_tokens, private_json,
                      process_start, read_config, read_time, settings_from, source_model, window_limits)
 from .protocol import EmberfoldError, ROOT, node_path
 
 
 def configure_parser(parser):
     commands = parser.add_subparsers(dest="emberfold_command", required=True)
-    for name in ("setup", "doctor", "status", "rollback", "inspect", "recall", "protect", "rebuild"):
+    for name in ("setup", "doctor", "status", "rollback", "inspect", "recall", "protect", "rebuild", "downgrade"):
         command = commands.add_parser(name)
         command.add_argument("--json", action="store_true")
         if name in {"setup", "rollback"}:
@@ -28,8 +28,12 @@ def configure_parser(parser):
             command.add_argument("--check", action="store_true", help="Read-only: no model call, installation, or configuration write")
             command.add_argument("--install-deps", action="store_true", help="Consent to npm ci in this plugin only")
             command.add_argument("--profile", choices=("general", "creative", "reflective"), help="Continuity profile (defaults to the current policy or general)")
-        if name in {"inspect", "recall", "protect", "rebuild"}:
-            command.add_argument("--session", required=True)
+        if name in {"inspect", "recall", "protect", "rebuild", "downgrade"}:
+            command.add_argument("--session", required=name != "downgrade")
+        if name == "downgrade":
+            choice = command.add_mutually_exclusive_group()
+            choice.add_argument("--apply", action="store_true", help="Let this conversation's next /compress write a handoff that plugin 0.5.2 can read")
+            choice.add_argument("--cancel", action="store_true", help="Return to the current handoff format at the next compaction")
         if name == "recall":
             command.add_argument("--message-id", action="append", required=True)
         if name == "protect":
@@ -266,6 +270,16 @@ def rollback(args):
     return {"rolled_back": True, "history_preserved": True, "restart_requested": args.restart}
 
 
+def _sealed_sessions():
+    """Conversations whose current handoff an earlier plugin version cannot read."""
+    sessions = []
+    for path in sorted(data_path().glob("*.head.json")):
+        head = json.loads(path.read_text())
+        if head.get("handoff_version") == 3:
+            sessions.append(head["session_id"])
+    return sessions
+
+
 def session_command(args, ctx):
     with ExitStack() as stack:
         try:
@@ -281,26 +295,36 @@ def session_command(args, ctx):
             persistence = stack.enter_context(open_persistence_reader(home_path()))
         engine = EmberfoldEngine(ctx.llm)
         engine.bind_session_state(database, args.session, persistence=persistence)
-        active = engine._originals(False)
-        checkpoint = checkpoint_in(active)
+        active = engine._conversation()
+        handoff = handoff_in(active)
+        checkpoint = handoff["checkpoint"] if handoff else None
         engine.namespace = engine._namespace(checkpoint)
         if not checkpoint and args.emberfold_command == "inspect":
             return {"checkpoint": None, "sources": [{"id": message.get("message_uid"), "role": message["role"]}
                     for message in active if message.get("message_uid")]}
         if not checkpoint and args.emberfold_command != "protect":
             raise EmberfoldError("CHECKPOINT_UNAVAILABLE")
+        opened = None
         if checkpoint:
-            sources = engine._covered_sources(checkpoint, active)
-            engine._run("validate", {"checkpoint": checkpoint, "history": sources, "namespace": engine.namespace})
-        else:
-            sources = [normalize(message) for message in active if message.get("message_uid") and message["role"] != "system"]
+            opened = engine._validate_handoff(handoff, active)
+            checkpoint = opened["checkpoint"]
         if args.emberfold_command == "inspect":
-            return {"checkpoint": checkpoint, "validation": "passed", "originals": "retained"}
+            return {"checkpoint": checkpoint, "earlier_messages": opened["sealed"]["count"], "handoff_version": handoff["version"],
+                    "validation": "passed", "originals": "retained"}
+        if args.emberfold_command == "downgrade":
+            path = engine._downgrade_path()
+            if args.apply:
+                private_json(path, {"version": 1, "session_id": args.session})
+                return {"queued": True, "published": False, "ready": handoff["version"] < 3,
+                        "next": "Run /compress in this session, then check that inspect reports handoff_version 1 or 2"}
+            if args.cancel:
+                path.unlink(missing_ok=True)
+            return {"queued": path.exists(), "ready": handoff["version"] < 3, "handoff_version": handoff["version"]}
         if args.emberfold_command == "recall":
             return json.loads(engine.handle_tool_call("emberfold_recall", {"message_ids": args.message_id}))
         if args.emberfold_command == "rebuild":
             if not args.apply:
-                return {"dry_run": True, "model_calls": False, "source_messages": len(sources), "head": checkpoint["id"],
+                return {"dry_run": True, "model_calls": False, "source_messages": len(checkpoint["source_message_ids"]) + opened["sealed"]["count"], "head": checkpoint["id"],
                         "next": "Use --apply --expected-head HEAD, then /compress in the same session"}
             if args.expected_head != checkpoint["id"]:
                 raise EmberfoldError("REBUILD_HEAD_MISMATCH")
@@ -312,7 +336,7 @@ def session_command(args, ctx):
                       if persistence is not None else database.get_compression_lock_holder(args.session))
             if holder:
                 raise EmberfoldError("COMPACTION_IN_PROGRESS: retry after the host commit")
-            source = next((message for message in sources if message["id"] == args.message_id), None)
+            source = engine.protectable(opened, active, args.message_id)
             if not source or not isinstance(source.get("content"), str) or args.start < 0 or args.end <= args.start:
                 raise EmberfoldError("PROTECTION_INVALID")
             encoded = source["content"].encode("utf-16-le")
@@ -341,6 +365,8 @@ def handle_cli(args, ctx):
             result = setup(args, ctx)
         elif name == "rollback":
             result = rollback(args)
+        elif name == "downgrade" and not args.session:
+            result = {"sessions": _sealed_sessions()}
         else:
             result = session_command(args, ctx)
         _emit(result)
